@@ -1,0 +1,3 @@
+# Multicam: green "sys" and blue "user" LEDs of the Cubie A7S writable by
+# group video (user radxa), so the service switches them without sudo.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="radxa:green:sys|radxa:blue:user", RUN+="/usr/bin/chgrp video /sys%p/brightness /sys%p/trigger", RUN+="/usr/bin/chmod g+w /sys%p/brightness /sys%p/trigger"

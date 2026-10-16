@@ -1,0 +1,8 @@
+#!/bin/sh
+# Set the system clock from the browser's time (Multicam: the MULTICAM access
+# point has no Internet, hence no NTP). Called through sudo by the service;
+# only a number of seconds since the epoch is accepted.
+case "$1" in
+''|*[!0-9.]*|*.*.*) echo "usage: minicam-settime EPOCH_SECONDS" >&2; exit 2 ;;
+esac
+exec /usr/bin/date -s "@$1"

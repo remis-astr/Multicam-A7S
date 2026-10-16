@@ -1,0 +1,13 @@
+[Unit]
+Description=DHCP for the MULTICAM access point (dnsmasq, 192.168.4.10-100)
+BindsTo=multicam-ap.service
+After=multicam-ap.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/dnsmasq --conf-file=/dev/null --keep-in-foreground --interface=wlan0 --bind-dynamic --except-interface=lo --dhcp-range=192.168.4.10,192.168.4.100,1h --dhcp-leasefile=/var/lib/misc/multicam-dhcp.leases --pid-file=/run/multicam-dhcp.pid
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multicam-ap.service

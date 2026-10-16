@@ -1,0 +1,538 @@
+from __future__ import annotations
+
+import ctypes
+import logging
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+from minicam.config import load_config, read_state, write_state
+from minicam.camera.request import FrameRequest
+from minicam.camera.sensors import bits_from_format, get_sensor_profile
+from minicam.camera.v4l2cam import V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera
+
+log = logging.getLogger(__name__)
+
+# Cubie A7S : capture V4L2 directe (VIN Allwinner), sans libcamera ni ISP.
+# Même interface publique que la version picamera2 de Multicam ; le RAW est
+# livré en uint16 non empaqueté (0..2**bits-1), et le flux couleur "main" est
+# calculé en logiciel à partir du RAW (_develop).
+
+# Ligne nominale de l'IMX327 (HMAX 4400 à 148,5 MHz) : unité de
+# V4L2_CID_EXPOSURE, en Q4 (16 = une ligne). Voir drivers/imx327.
+_LINE_US = 4400 / 148.5
+
+# Images à attendre après un changement de pose/gain avant qu'une capture
+# reflète les nouveaux réglages : le capteur les prend à la frontière d'image
+# suivante (REGHOLD), l'image en cours de lecture garde les anciens.
+_SETTLE_FRAMES = 2
+
+# Rendu demi-résolution de l'aperçu en Halide (native/, compilé sur la carte
+# par native/build.sh) : ~10x plus rapide que la version numpy, qui reste le
+# repli si la bibliothèque manque.
+_DEVELOP_LIB = Path(__file__).resolve().parents[3] / "native" / "libdevelop.so"
+_u16p = ctypes.POINTER(ctypes.c_uint16)
+_u8p = ctypes.POINTER(ctypes.c_uint8)
+
+
+def _load_develop() -> Any:
+    try:
+        lib = ctypes.CDLL(str(_DEVELOP_LIB))
+    except OSError:
+        log.warning("%s absente : aperçu rendu en numpy (plus lent)", _DEVELOP_LIB)
+        return None
+    fn = lib.develop_half_run
+    fn.argtypes = [_u16p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                   _u8p, _u8p, _u8p, ctypes.c_int, ctypes.c_int, _u8p]
+    fn.restype = ctypes.c_int
+    return fn
+
+
+_develop_half_run: Any = None
+_develop_loaded = False
+
+# OpenCV nomme ses codes Bayer d'après la 2e ligne du motif (voir
+# routes_capture._CV2_BAYER_CODE) ; ici en sortie BGR.
+_CV2_BAYER_BGR = {
+    "RGGB": cv2.COLOR_BayerBG2BGR,
+    "BGGR": cv2.COLOR_BayerRG2BGR,
+    "GRBG": cv2.COLOR_BayerGB2BGR,
+    "GBRG": cv2.COLOR_BayerGR2BGR,
+}
+
+
+class CameraController:
+    def __init__(self) -> None:
+        cfg = load_config()
+        state = read_state()
+        self.sensor: str = cfg["camera"].get("sensor", "imx327")
+        try:
+            self.profile = get_sensor_profile(self.sensor)
+        except ValueError:
+            log.error("Capteur inconnu %r en config — repli sur imx327", self.sensor)
+            self.sensor = "imx327"
+            self.profile = get_sensor_profile(self.sensor)
+        self.gain: float = min(state.get("gain", cfg["camera"]["default_gain"]), self.profile.gain_max)
+        self.exposure_us: int = int(state.get("exposure_us", cfg["camera"]["default_exposure_ms"] * 1000))
+        self.raw_mode: str = state.get("raw_mode", self.profile.raw_modes[0].name)
+        if self.raw_mode not in {m.name for m in self.profile.raw_modes}:
+            self.raw_mode = self.profile.raw_modes[0].name
+        self.wb_red: float = state.get("wb_red", 1.0)
+        self.wb_blue: float = state.get("wb_blue", 1.0)
+        # Balance des blancs automatique (gray world sur le RAW, _auto_wb) :
+        # sans ISP ni matrice couleur, le RAW brut tire franchement vers le vert.
+        self.wb_auto: bool = bool(state.get("wb_auto", True))
+        self.contrast: float = float(state.get("contrast", 1.0))
+        self.sharpness: float = float(state.get("sharpness", 1.0))
+        self.saturation: float = float(state.get("saturation", 1.0))
+        self.brightness: float = float(state.get("brightness", 0.0))
+        self.noise_reduction: int = int(state.get("noise_reduction", 1))
+        self._lock = threading.Lock()
+        self._cam: V4L2Camera | None = None
+        self._thread: threading.Thread | None = None
+        self._running = False
+        # Dernière image reçue + attente des suivantes (capture_*)
+        self._cond = threading.Condition()
+        self._frame: Frame | None = None
+        # Captures en attente d'une image : le fil de capture ne copie une
+        # image que si quelqu'un l'attend (ou si une fonction de rappel est
+        # inscrite) — voir V4L2Camera.read(copy=).
+        self._waiters = 0
+        # Réglages effectivement sur le capteur à partir de l'image _settle_seq
+        self._settle_seq = 0
+        self._sensor_exp_us = self.exposure_us
+        self._sensor_gain = self.gain
+        self._prev_exp_us = self.exposure_us
+        self._prev_gain = self.gain
+        # Appelées par le thread de capture pour chaque image produite — voir
+        # add_frame_callback.
+        self._frame_callbacks: list = []
+        self._luts: tuple | None = None
+
+    # --- modes ---------------------------------------------------------------
+    def _raw_stream(self) -> tuple[tuple[int, int], str]:
+        """True sensor capture size+format of the selected raw_mode. Use
+        `raw_size` for data as delivered (modes with a `crop_width` deliver
+        a narrower width than they capture)."""
+        mode = self.profile.get_raw_mode(self.raw_mode)
+        return mode.size, mode.format
+
+    @property
+    def raw_bits(self) -> int:
+        _, raw_format = self._raw_stream()
+        return bits_from_format(raw_format)
+
+    @property
+    def raw_size(self) -> tuple[int, int]:
+        return self.profile.get_raw_mode(self.raw_mode).delivered_size
+
+    @property
+    def bayer_pattern(self) -> str:
+        return self.profile.get_raw_mode(self.raw_mode).bayer
+
+    def _apply_width_crop(self, raw_arr: np.ndarray) -> np.ndarray:
+        """Center-crop a captured RAW array's width to the mode's crop_width,
+        if set (see RawMode.crop_width). Here RAW is plain uint16 pixels, so
+        only the Bayer phase constrains the offset (even)."""
+        mode = self.profile.get_raw_mode(self.raw_mode)
+        if mode.crop_width is None:
+            return raw_arr
+        x0 = (mode.size[0] - mode.crop_width) // 2 & ~1
+        return raw_arr[:, x0:x0 + mode.crop_width]
+
+    # --- ouverture / fermeture -----------------------------------------------
+    def open(self) -> None:
+        with self._lock:
+            mode = self.profile.get_raw_mode(self.raw_mode)
+            cam = V4L2Camera(mode.size[0], mode.size[1], bayer=mode.bayer,
+                             sensor_prefix=self.sensor)
+            cam.start()
+            self._cam = cam
+            try:
+                self._write_controls(self.exposure_us, self.gain)
+            except Exception:
+                cam.stop()
+                self._cam = None
+                raise
+            self._running = True
+            self._thread = threading.Thread(target=self._capture_loop, name="v4l2-capture", daemon=True)
+            self._thread.start()
+            log.info("Camera opened mode=%s gain=%.1f exposure_us=%d", self.raw_mode, self.gain, self.exposure_us)
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop_locked()
+            log.info("Camera closed")
+
+    def _stop_locked(self) -> None:
+        self._running = False
+        if self._thread:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        if self._cam:
+            self._cam.stop()
+            self._cam = None
+        with self._cond:
+            self._frame = None
+            self._cond.notify_all()
+
+    def _capture_loop(self) -> None:
+        cam = self._cam
+        while self._running and cam is self._cam:
+            try:
+                frame = cam.read(0.5, copy=self._waiters > 0 or bool(self._frame_callbacks))
+            except OSError:
+                log.exception("Lecture V4L2 en échec")
+                time.sleep(0.5)
+                continue
+            if frame is None:
+                continue
+            with self._cond:
+                if frame.sequence >= self._settle_seq:
+                    exp_us, gain = self._sensor_exp_us, self._sensor_gain
+                else:
+                    exp_us, gain = self._prev_exp_us, self._prev_gain
+                frame.exposure_us, frame.gain = exp_us, gain
+                self._frame = frame
+                self._cond.notify_all()
+            if self._frame_callbacks and frame.array is not None:
+                mode = self.profile.get_raw_mode(self.raw_mode)
+                request = FrameRequest(frame.array, mode.size, self._metadata(frame))
+                for fn in list(self._frame_callbacks):
+                    try:
+                        fn(request)
+                    except Exception:
+                        log.exception("Callback d'image en échec")
+
+    def add_frame_callback(self, fn) -> None:
+        """`fn(request)` est appelée dans le thread de capture pour chaque
+        image produite (présélection Lucky Stack : aucune image ratée). Elle
+        doit rendre la main vite. Survit aux réouvertures de la caméra."""
+        self._frame_callbacks.append(fn)
+
+    def remove_frame_callback(self, fn) -> None:
+        if fn in self._frame_callbacks:
+            self._frame_callbacks.remove(fn)
+
+    # --- réglages du capteur ------------------------------------------------
+    def _write_controls(self, exposure_us: int, gain: float) -> None:
+        """Pose et gain sur le subdev du capteur ; les captures suivantes
+        attendent que l'image les reflète (_settle_seq)."""
+        cam = self._cam
+        if cam is None:
+            return
+        lines_q4 = max(16, int(exposure_us * 16 / _LINE_US))
+        gain_q4 = max(16, int(round(gain * 16)))
+        cam.set_ctrl(V4L2_CID_EXPOSURE, lines_q4)
+        cam.set_ctrl(V4L2_CID_GAIN, gain_q4)
+        with self._cond:
+            last = self._frame.sequence if self._frame else -1
+            self._prev_exp_us, self._prev_gain = self._sensor_exp_us, self._sensor_gain
+            self._sensor_exp_us, self._sensor_gain = exposure_us, gain
+            self._settle_seq = last + 1 + _SETTLE_FRAMES
+
+    def set_gain(self, gain: float) -> None:
+        with self._lock:
+            self.gain = max(1.0, min(self.profile.gain_max, gain))
+            self._write_controls(self.exposure_us, self.gain)
+        self._persist()
+        log.info("Gain set to %.2f", self.gain)
+
+    def set_gain_transient(self, gain: float) -> float:
+        """Apply gain to the sensor without updating self.gain or persisting.
+        Used by timelapse auto-gain so restore_preview_settings recovers the original value."""
+        clamped = max(1.0, min(self.profile.gain_max, gain))
+        with self._lock:
+            self._write_controls(self.exposure_us, clamped)
+        return clamped
+
+    def set_exposure_ms(self, ms: float) -> None:
+        with self._lock:
+            self.exposure_us = int(max(0.1, min(120000.0, ms)) * 1000)
+            self._write_controls(self.exposure_us, self.gain)
+        self._persist()
+        log.info("Exposure set to %d µs", self.exposure_us)
+
+    def set_mode(self, name: str) -> None:
+        """Switch the active raw sensor mode (crop size)."""
+        self.profile.get_raw_mode(name)  # raises ValueError if unknown
+        reopen = self._cam is not None
+        with self._lock:
+            self._stop_locked()
+            self.raw_mode = name
+        if reopen:
+            self.open()
+        self._persist()
+        log.info("Raw mode set to %s", self.raw_mode)
+
+    def reset_mode_to_default(self) -> None:
+        """Revenir (caméra fermée) au mode par défaut, persisté pour le
+        prochain démarrage."""
+        self.raw_mode = self.profile.raw_modes[0].name
+        self._persist()
+
+    def set_isp_controls(self, contrast: float, sharpness: float, saturation: float,
+                         brightness: float, noise_reduction: int) -> None:
+        """Réglages du rendu couleur (_develop) ; noise_reduction est gardé
+        pour l'interface mais sans effet (pas d'ISP)."""
+        with self._lock:
+            self.contrast = max(0.0, min(32.0, contrast))
+            self.sharpness = max(0.0, min(16.0, sharpness))
+            self.saturation = max(0.0, min(32.0, saturation))
+            self.brightness = max(-1.0, min(1.0, brightness))
+            self.noise_reduction = max(0, min(3, noise_reduction))
+            self._luts = None
+        self._persist()
+        log.info("ISP controls: contrast=%.1f sharpness=%.1f saturation=%.1f brightness=%.2f NR=%d",
+                 self.contrast, self.sharpness, self.saturation, self.brightness, self.noise_reduction)
+
+    def set_wb(self, red: float, blue: float) -> None:
+        with self._lock:
+            self.wb_red = max(0.1, min(8.0, red))
+            self.wb_blue = max(0.1, min(8.0, blue))
+            self._luts = None
+        self._persist()
+        log.info("WB set R=%.2f B=%.2f", self.wb_red, self.wb_blue)
+
+    def set_wb_auto(self, enabled: bool) -> None:
+        """Balance automatique ; en la coupant, les derniers gains calculés
+        restent comme réglage manuel."""
+        with self._lock:
+            self.wb_auto = enabled
+        self._persist()
+        log.info("WB auto %s (R=%.2f B=%.2f)", "on" if enabled else "off", self.wb_red, self.wb_blue)
+
+    def _auto_wb(self, raw: np.ndarray) -> None:
+        """Gray world : gains R et B qui égalisent les moyennes des plans R,
+        G, B (noir retiré), sur une image sous-échantillonnée, lissés d'une
+        image à l'autre. Tables refaites seulement si un gain bouge de >1 %."""
+        bits = self.raw_bits
+        black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
+        means = {}
+        pattern = self.bayer_pattern
+        for dy in (0, 1):
+            for dx in (0, 1):
+                c = pattern[dy * 2 + dx]
+                m = float(raw[dy::8, dx::8].mean()) - black
+                means[c] = means.get(c, 0.0) + m / (2 if c == "G" else 1)
+        if min(means.values()) <= 1.0:
+            return  # image noire : rien à équilibrer
+        alpha = 0.3
+        red = min(8.0, max(0.1, (1 - alpha) * self.wb_red + alpha * means["G"] / means["R"]))
+        blue = min(8.0, max(0.1, (1 - alpha) * self.wb_blue + alpha * means["G"] / means["B"]))
+        if abs(red / self.wb_red - 1) > 0.01 or abs(blue / self.wb_blue - 1) > 0.01:
+            self.wb_red, self.wb_blue = red, blue
+            self._luts = None
+
+    # --- captures -----------------------------------------------------------
+    def _metadata(self, frame: Frame) -> dict[str, Any]:
+        return {
+            "ExposureTime": frame.exposure_us,
+            "AnalogueGain": frame.gain,
+            "SensorTimestamp": int(frame.timestamp * 1e9),
+            "FrameSequence": frame.sequence,
+        }
+
+    def _next_frame(self) -> Frame:
+        """Prochaine image reçue après l'appel, prise avec les réglages en
+        cours (attend _settle_seq après un changement)."""
+        with self._cond:
+            if self._cam is None:
+                raise RuntimeError("Camera not open")
+            last = self._frame.sequence if self._frame else -1
+            target = max(last + 1, self._settle_seq)
+            timeout = 3.0 + (_SETTLE_FRAMES + 2) * max(self._sensor_exp_us, self._prev_exp_us) / 1e6
+            self._waiters += 1
+            try:
+                ok = self._cond.wait_for(
+                    lambda: self._cam is None or (self._frame is not None and self._frame.array is not None
+                                                  and self._frame.sequence >= target),
+                    timeout)
+            finally:
+                self._waiters -= 1
+            if self._cam is None:
+                raise RuntimeError("Camera closed")
+            if not ok:
+                raise RuntimeError(f"aucune image de la caméra en {timeout:.0f} s")
+            return self._frame
+
+    def capture_raw(self) -> tuple[Any, dict[str, Any]]:
+        frame = self._next_frame()
+        return self._apply_width_crop(frame.array), self._metadata(frame)
+
+    def capture_raw_with_settings(self, gain: float, exposure_ms: float) -> Any:
+        """Capture one RAW frame with temporary settings, then restore."""
+        with self._lock:
+            if not self._cam:
+                raise RuntimeError("Camera not open")
+            exp_us = int(max(0.1, min(120000.0, exposure_ms)) * 1000)
+            self._write_controls(exp_us, max(1.0, min(self.profile.gain_max, gain)))
+        try:
+            frame = self._next_frame()
+        finally:
+            with self._lock:
+                self._write_controls(self.exposure_us, self.gain)
+        return self._apply_width_crop(frame.array)
+
+    def capture_frame(self) -> Any:
+        frame = self._next_frame()
+        return self._develop(self._apply_width_crop(frame.array))
+
+    def capture_preview(self) -> Any:
+        """Image couleur en demi-résolution pour l'aperçu (_develop_half) :
+        ~4x moins chère que capture_frame, JPEG compris."""
+        frame = self._next_frame()
+        return self._develop_half(self._apply_width_crop(frame.array))
+
+    def capture_frame_with_settings(self, gain: float, exposure_ms: float) -> Any:
+        """Capture one frame with temporary settings, then restore preview settings."""
+        return self._develop(self.capture_raw_with_settings(gain, exposure_ms))
+
+    def capture_frame_full_res(self) -> Any:
+        """Image couleur du mode courant : sans ISP, pas de flux "main" plus
+        petit que le RAW, donc rien à reconfigurer."""
+        return self.capture_frame()
+
+    def apply_timelapse_settings(self) -> None:
+        """Remettre les réglages mémorisés sur le capteur et attendre une
+        image qui les reflète."""
+        with self._lock:
+            if not self._cam:
+                raise RuntimeError("Camera not open")
+            self._write_controls(self.exposure_us, self.gain)
+        frame = self._next_frame()
+        log.info("Timelapse settings applied from frame #%d: exposure=%d µs gain=%.2f",
+                 frame.sequence, frame.exposure_us, frame.gain)
+
+    def restore_preview_settings(self) -> None:
+        """Restore persistent preview settings after a sequence or timelapse."""
+        with self._lock:
+            self._write_controls(self.exposure_us, self.gain)
+        log.info("Preview settings restored: gain=%.2f exposure_us=%d", self.gain, self.exposure_us)
+
+    # --- rendu couleur (remplace l'ISP) --------------------------------------
+    def _lut_set(self) -> tuple:
+        """Tables RAW -> 8 bits pour R, G, B : noir, balance des blancs,
+        luminosité/contraste, gamma ~sRGB, en une seule indexation."""
+        luts = self._luts
+        if luts is not None:
+            return luts
+        bits = self.raw_bits
+        black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
+        x = np.arange(2 ** bits, dtype=np.float32)
+        lin = np.clip((x - black) / (2 ** bits - 1 - black), 0.0, None)
+
+        def lut(gain: float) -> np.ndarray:
+            v = np.clip(lin * gain, 0.0, 1.0) ** (1 / 2.2)
+            v = (v - 0.5) * self.contrast + 0.5 + self.brightness
+            return (np.clip(v, 0.0, 1.0) * 255 + 0.5).astype(np.uint8)
+
+        luts = (lut(self.wb_red), lut(1.0), lut(self.wb_blue))
+        self._luts = luts
+        return luts
+
+    def _develop(self, raw: np.ndarray) -> np.ndarray:
+        """RAW uint16 -> BGR uint8 (h, w, 3), comme le flux "main" de l'ISP."""
+        if self.wb_auto:
+            self._auto_wb(raw)
+        lut_r, lut_g, lut_b = self._lut_set()
+        pattern = self.bayer_pattern
+        out = np.empty(raw.shape, dtype=np.uint8)
+        for dy in (0, 1):
+            for dx in (0, 1):
+                c = pattern[dy * 2 + dx]
+                lut = lut_r if c == "R" else lut_b if c == "B" else lut_g
+                out[dy::2, dx::2] = lut[raw[dy::2, dx::2]]
+        return self._finish(cv2.cvtColor(out, _CV2_BAYER_BGR[pattern]))
+
+    def _develop_half(self, raw: np.ndarray) -> np.ndarray:
+        """RAW uint16 -> BGR uint8 en demi-résolution : chaque carré 2x2 du
+        motif Bayer donne un pixel (R, moyenne des deux G, B), sans
+        dématriçage — comme tools/preview."""
+        global _develop_half_run, _develop_loaded
+        if self.wb_auto:
+            self._auto_wb(raw)
+        lut_r, lut_g, lut_b = self._lut_set()
+        if not _develop_loaded:
+            _develop_half_run, _develop_loaded = _load_develop(), True
+        if _develop_half_run is not None and lut_r.size == 4096 and raw.strides[1] == 2:
+            pattern = self.bayer_pattern
+            ri = pattern.index("R")
+            h, w = raw.shape
+            out = np.empty((h // 2, w // 2, 3), dtype=np.uint8)
+            err = _develop_half_run(
+                raw.ctypes.data_as(_u16p), w, h, raw.strides[0] // 2,
+                lut_r.ctypes.data_as(_u8p), lut_g.ctypes.data_as(_u8p), lut_b.ctypes.data_as(_u8p),
+                ri % 2, ri // 2, out.ctypes.data_as(_u8p))
+            if err == 0:
+                return self._finish(out)
+            log.warning("develop_half_run : erreur Halide %d, repli numpy", err)
+        planes: dict[str, list[np.ndarray]] = {"R": [], "G": [], "B": []}
+        pattern = self.bayer_pattern
+        for dy in (0, 1):
+            for dx in (0, 1):
+                planes[pattern[dy * 2 + dx]].append(raw[dy::2, dx::2])
+        g0, g1 = planes["G"]
+        g = (g0 + g1) >> 1   # 2 x 12 bits tient dans uint16
+        bgr = cv2.merge([lut_b[planes["B"][0]], lut_g[g], lut_r[planes["R"][0]]])
+        return self._finish(bgr)
+
+    def _finish(self, bgr: np.ndarray) -> np.ndarray:
+        """Saturation et netteté, communes aux deux rendus."""
+        if abs(self.saturation - 1.0) > 1e-3:
+            gray = cv2.cvtColor(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
+            bgr = cv2.addWeighted(bgr, self.saturation, gray, 1.0 - self.saturation, 0)
+        if self.sharpness > 1.0 + 1e-3:
+            blur = cv2.GaussianBlur(bgr, (0, 0), 1.0)
+            amount = min(self.sharpness - 1.0, 4.0)
+            bgr = cv2.addWeighted(bgr, 1.0 + amount, blur, -amount, 0)
+        return bgr
+
+    # --- état ---------------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        return {
+            "sensor": self.sensor,
+            "gain": self.gain,
+            "gain_max": self.profile.gain_max,
+            "exposure_us": self.exposure_us,
+            "exposure_ms": self.exposure_us / 1000,
+            "raw_mode": self.raw_mode,
+            "raw_modes": [m.name for m in self.profile.raw_modes],
+            # Dimensions livrées de chaque mode (Live Stack : choix du mode et du ROI)
+            "raw_modes_info": [
+                {"name": m.name, "width": m.delivered_size[0], "height": m.delivered_size[1],
+                 "binned": m.binned, "bits": bits_from_format(m.format)}
+                for m in self.profile.raw_modes
+            ],
+            "raw_size": list(self.raw_size),
+            "wb_red": self.wb_red,
+            "wb_blue": self.wb_blue,
+            "wb_auto": self.wb_auto,
+            "contrast": self.contrast,
+            "sharpness": self.sharpness,
+            "saturation": self.saturation,
+            "brightness": self.brightness,
+            "noise_reduction": self.noise_reduction,
+            "open": self._cam is not None,
+        }
+
+    def _persist(self) -> None:
+        state = read_state()
+        state.update({
+            "gain": self.gain,
+            "exposure_us": self.exposure_us,
+            "raw_mode": self.raw_mode,
+            "wb_red": self.wb_red,
+            "wb_blue": self.wb_blue,
+            "wb_auto": self.wb_auto,
+            "contrast": self.contrast,
+            "sharpness": self.sharpness,
+            "saturation": self.saturation,
+            "brightness": self.brightness,
+            "noise_reduction": self.noise_reduction,
+        })
+        write_state(state)
