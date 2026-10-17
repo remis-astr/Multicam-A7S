@@ -121,7 +121,7 @@ class V4L2Camera:
             parm = bytearray(_PARM_SIZE)
             # type, capability, capturemode, timeperframe {num, den}. Le driver
             # IMX327 borne la VMAX au minimum du mode : une demande haute donne
-            # la cadence maximale du mode (30, 56, 62 i/s), la pose l'allonge.
+            # la cadence maximale du mode (60, 112, 125 i/s à 891 Mb/s), la pose l'allonge.
             struct.pack_into("<IIIII", parm, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                              0, V4L2_MODE_VIDEO, 1, self.fps)
             try:

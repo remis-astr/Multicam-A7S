@@ -112,8 +112,9 @@ class SensorProfile:
 # on-device: correct centered crop, no corruption, at both hardware sizes.
 #
 # Cubie A7S: imx327_mipi driver (drivers/imx327 of the A7S repo), 2 lanes at
-# 445.5 Mbit/s, HMAX 4400 — half the Pi's line rate, so 540p/480p reach
-# 56/62 fps instead of 112-125 (measured, no lost frame). Their rows are the
+# 891 Mbit/s, HMAX 2200 like the Pi (mipi_891=1, system/imx327-mipi.conf):
+# 1080p 60, 540p 112.5, 480p 125 fps (measured, no lost frame); without
+# that option the driver stays at 445.5 Mbit/s, half those rates. Their rows are the
 # top band of the sensor, not centered (same as the Pi driver, which sets no
 # vertical offset either). RAW is delivered unpacked (uint16) by the VIN —
 # the "_CSI2P" format names are kept only for their bit depth.

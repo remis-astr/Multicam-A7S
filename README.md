@@ -52,12 +52,12 @@ bout en bout, en 1080p, 540p et 480p.
 |---|---|
 | Aperçu en direct (page principale) | Oui, couleur, demi-résolution, 10 i/s |
 | Pose 0,1 ms – 120 s, gain ×1 – ×64 | Oui, pose exacte de 0,1 s à 115 s (mesurée) |
-| Modes 1080p / 540p / 480p | Oui, 30 / 56 / 62 i/s sans image perdue |
+| Modes 1080p / 540p / 480p | Oui, 60 / 112 / 125 i/s sans image perdue (comme le Pi) |
 | Photo FITS (RAW 12 bits, BAYERPAT, EXPTIME, GAIN, BLKLEVEL) | Oui |
 | Photo PNG, galerie photos | Oui |
 | Timelapse (RAW FITS, JPEG, PNG) | Oui (même code que Multicam) |
 | Live Stack, Lucky Stack (flux `/ws/raw`) | Oui |
-| Présélection Lucky Stack sur la carte | Oui, toutes les images analysées à 62 i/s |
+| Présélection Lucky Stack sur la carte | Oui, toutes les images analysées à 62 i/s (mesuré à 445 Mb/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |
 | Heure prise sur le navigateur (pas de NTP sur le point d'accès) | Oui |
 | Point d'accès Wi-Fi `MULTICAM` | Oui, Wi-Fi 6 (HE), 5 GHz, 80 MHz |
@@ -83,10 +83,12 @@ sans équivalent, a été retirée de l'interface.
 0–4095), et non en CSI-2 empaqueté (3 octets pour 2 pixels) comme
 libcamera. Les fonctions de dépaquetage de Multicam acceptent les deux.
 
-**Cadences divisées par deux.** La liaison MIPI tourne à 445,5 Mb/s par
-voie (2 voies, HMAX 4400), contre 891 Mb/s sur le Pi : 1080p à 30 i/s au
-lieu de 60, 540p à 56 au lieu de 112, 480p à 62 au lieu de 125. Le
-récepteur MIPI de l'A733 n'a pas encore été validé à 891 Mb/s.
+**Liaison MIPI à 891 Mb/s par voie** (2 voies, HMAX 2200), comme sur le Pi :
+1080p à 60 i/s, 540p à 112,5, 480p à 125. Le driver démarre à 445,5 Mb/s
+(cadences moitié) ; `app/install.sh` installe `/etc/modprobe.d/imx327-mipi.conf`
+(`options imx327_mipi mipi_891=1`). Le paramètre se change aussi à chaud,
+entre deux flux : `/sys/module/imx327_mipi/parameters/mipi_891`. Le
+récepteur de l'A733 règle seul son temps de settle d'après le débit mesuré.
 
 **Pas de mode 720p** pour l'instant (le driver n'a que 1080p, 540p et 480p).
 
@@ -285,7 +287,9 @@ Sur la carte, IMX327 en RAW 12 bits :
 
 | Mesure | Valeur |
 |---|---|
-| Cadences 1080p / 540p / 480p | 30,0 / 56,2 / 62,5 i/s, 0 image perdue sur 300 |
+| Cadences 1080p / 540p / 480p (891 Mb/s) | 60,0 / 112,5 / 125,0 i/s, 0 image perdue (2 × 2000 en 540p) |
+| Mires du capteur à 891 Mb/s | reçues au bit près |
+| Cadences à 445,5 Mb/s | 30,0 / 56,2 / 62,5 i/s |
 | Poses | exactes de 0,1 s à 115 s |
 | Noir, bruit de lecture (gain 0) | 240,4 ; 0,9 niveau |
 | Capture V4L2 en Python | 20 % d'un cœur à 30 i/s en copiant toutes les images |
@@ -330,11 +334,11 @@ Sur la carte, IMX327 en RAW 12 bits :
 
 ## Limites et chantiers
 
-- **MIPI à 891 Mb/s par voie** (HMAX 2200, comme le Pi) : doublerait les
-  cadences (60 / 112 / 125 i/s). Demande de régler les timings MIPI du
-  driver et du VIN (`mipi_bps`, `time_hs`, `combo_mode`).
-- **Mode 720p** : 1920×720 (~43 i/s à la vitesse actuelle), recadré à 1280
-  par Multicam ; à faire de préférence avec le chantier précédent.
+- **Mode 720p** : 1920×720 (~86 i/s à 891 Mb/s), recadré à 1280 par
+  Multicam.
+- **Copie des images en 1080p à 60 i/s** : la copie de 4 Mo depuis la
+  mémoire DMA non cachée prend ~16 ms ; environ 1 image sur 150 perdue
+  quand chaque image est copiée (540p et 480p tiennent).
 - **Centrer les bandes 540p/480p** sur le capteur : le décalage vertical de
   fenêtre (WINPV) n'agit qu'en mode fenêtre (WINMODE_CROP), réputé sans effet
   sur l'IMX327 ; jamais essayé.

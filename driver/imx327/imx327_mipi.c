@@ -16,8 +16,8 @@
  *    "planetary" 1920x540 / 1920x480 VMAX-height crop modes.
  *  - 2-lane 445.5 Mbit/s CSI timing, HMAX 4400 and FRSEL=30fps:
  *    Allwinner's imx307_mipi.c (same register family), whose 2-lane mode
- *    targets this VIN; mainline's 891 Mbit/s 60 fps 2-lane timing is NOT used
- *    here until the A733 MIPI receiver is known to take it.
+ *    targets this VIN (default); mainline's 891 Mbit/s 60 fps 2-lane timing
+ *    (HMAX 2200, as Minicam on the Pi) behind the mipi_891 parameter.
  *
  * Output: MEDIA_BUS_FMT_SRGGB12_1X12 (same Bayer label as Minicam's IMX327
  * profile), 2 data lanes, virtual channel 0.
@@ -77,6 +77,7 @@ MODULE_LICENSE("GPL");
 #define IMX327_WINMODE_1080P	(0 << 4)
 #define IMX327_FR_FDG_SEL	0x3009	/* FRSEL[1:0], FDG_SEL (HCG)[4] */
 #define IMX327_FRSEL_30FPS	0x02
+#define IMX327_FRSEL_60FPS	0x01
 #define IMX327_FDG_HCG		BIT(4)
 #define IMX327_BLKLEVEL_L	0x300a
 #define IMX327_BLKLEVEL_H	0x300b
@@ -106,6 +107,7 @@ MODULE_LICENSE("GPL");
 #define IMX327_GAIN_REG_MAX	230
 #define IMX327_GAIN_Q4_MAX	(2818 << 4)	/* 10^(69/20) = 2818x */
 #define IMX327_HMAX_1080P_2LANE	4400	/* 30 fps at 445.5 Mbit/s/lane */
+#define IMX327_HMAX_1080P_891	2200	/* 60 fps at 891 Mbit/s/lane */
 #define IMX327_HMAX_MAX		0xffff
 /* Longest pose in nominal (HMAX 4400) lines: 262141 * 65535 / 4400. */
 #define IMX327_EXP_LINES_MAX	3904411
@@ -129,6 +131,8 @@ MODULE_PARM_DESC(black_level, "Black level in 12-bit units (default 240 = 3840 i
 static bool isp_ae = false;
 module_param(isp_ae, bool, 0664);
 MODULE_PARM_DESC(isp_ae, "Accept exposure/gain requests from the ISP 3A (VIDIOC_VIN_SENSOR_EXP_GAIN); off = manual RAW control only");
+
+static bool mipi_891;	/* set through mipi_891_ops, after the mode table */
 
 static uint test_pattern;
 module_param(test_pattern, uint, 0664);
@@ -168,11 +172,13 @@ static struct regval_list sensor_default_regs[] = {
 	/* 2 data lanes */
 	{0x3407, 0x01},			/* PHY_LANE_NUM = lanes - 1 */
 	{0x3443, 0x01},			/* CSI_LANE_MODE = lanes - 1 */
+};
 
-	/*
-	 * CSI-2 timing for 222.75 MHz DDR = 445.5 Mbit/s per lane
-	 * (imx290_csi_222_75mhz, identical to Allwinner's imx307 2-lane table).
-	 */
+/*
+ * CSI-2 timing for 222.75 MHz DDR = 445.5 Mbit/s per lane
+ * (imx290_csi_222_75mhz, identical to Allwinner's imx307 2-lane table).
+ */
+static struct regval_list sensor_csi_445_regs[] = {
 	{0x3405, 0x10},			/* REPETITION */
 	{0x3446, 87}, {0x3447, 0x00},	/* TCLKPOST */
 	{0x3448, 55}, {0x3449, 0x00},	/* THSZERO */
@@ -182,6 +188,19 @@ static struct regval_list sensor_default_regs[] = {
 	{0x3450, 119}, {0x3451, 0x00},	/* TCLKZERO */
 	{0x3452, 31}, {0x3453, 0x00},	/* TCLKPREPARE */
 	{0x3454, 23}, {0x3455, 0x00},	/* TLPX */
+};
+
+/* 445.5 MHz DDR = 891 Mbit/s per lane (imx290_csi_445_5mhz, as on the Pi). */
+static struct regval_list sensor_csi_891_regs[] = {
+	{0x3405, 0x00},			/* REPETITION */
+	{0x3446, 119}, {0x3447, 0x00},	/* TCLKPOST */
+	{0x3448, 103}, {0x3449, 0x00},	/* THSZERO */
+	{0x344a, 71}, {0x344b, 0x00},	/* THSPREPARE */
+	{0x344c, 55}, {0x344d, 0x00},	/* TCLKTRAIL */
+	{0x344e, 63}, {0x344f, 0x00},	/* THSTRAIL */
+	{0x3450, 255}, {0x3451, 0x00},	/* TCLKZERO */
+	{0x3452, 63}, {0x3453, 0x00},	/* TCLKPREPARE */
+	{0x3454, 55}, {0x3455, 0x00},	/* TLPX */
 };
 
 /* INCK-dependent registers, 1080p readout family (imx290_1080p_clock_config + xclk_regs). */
@@ -290,7 +309,9 @@ static int imx327_write_timing(struct v4l2_subdev *sd, unsigned int hmax,
 
 /* ------------------------------------------------------------------------
  * Exposure: exp_val in lines, Q4, where a "line" is always one line of the
- * mode's nominal timing (HMAX 4400 = 29.63 us), whatever HMAX is in use.
+ * 445.5 Mbit/s timing (HMAX 4400 = 29.63 us), whatever HMAX is in use: at
+ * 891 Mbit/s (HMAX 2200) the pose is converted to twice as many sensor lines,
+ * so rawcap and Multicam need not know the link rate.
  *
  * Up to VMAX_MAX lines the frame is simply stretched (VMAX). Beyond that
  * (~7.7 s) the line itself is lengthened: HMAX grows (up to 0xffff) and the
@@ -316,9 +337,13 @@ static int sensor_s_exp(struct v4l2_subdev *sd, unsigned int exp_val)
 	u64 max_lines;
 	int ret;
 
+	if (exp_val > IMX327_EXP_LINES_MAX << 4)
+		exp_val = IMX327_EXP_LINES_MAX << 4;
 	max_lines = div_u64((u64)(IMX327_VMAX_MAX - IMX327_EXPOSURE_OFFSET) *
 			    IMX327_HMAX_MAX, base_h);
-	lines = exp_val >> 4;
+	/* Nominal Q4 lines -> lines of base_h. */
+	lines = DIV_ROUND_CLOSEST_ULL((u64)exp_val * IMX327_HMAX_1080P_2LANE,
+				      16 * base_h);
 	if (lines < 1)
 		lines = 1;
 	if (lines > max_lines)
@@ -349,9 +374,9 @@ static int sensor_s_exp(struct v4l2_subdev *sd, unsigned int exp_val)
 
 	imx327_hmax = hmax;
 	imx327_vts = vmax;
-	info->exp = lines << 4;
-	sensor_dbg("sensor_set_exp lines = %u -> hmax = %u, vmax = %u, shs1 = %u\n",
-		   lines, hmax, vmax, shs1);
+	info->exp = exp_val;
+	sensor_dbg("sensor_set_exp q4 = %u, lines = %u -> hmax = %u, vmax = %u, shs1 = %u\n",
+		   exp_val, lines, hmax, vmax, shs1);
 	return 0;
 }
 
@@ -747,6 +772,49 @@ static struct sensor_win_size sensor_win_sizes[] = {
 };
 #define N_WIN_SIZES (ARRAY_SIZE(sensor_win_sizes))
 
+/*
+ * mipi_891: 891 Mbit/s per lane and HMAX 2200 (the Pi's timing), doubling
+ * every frame rate (1080p 60, 540p 112, 480p 125 fps). Off by default.
+ * Writable while no stream runs: the mode table (hts, mipi_bps, fps_fixed)
+ * is patched at once, so the VIN (TDM buffers sized from fps_fixed) and
+ * S_PARM see the new timing at the next stream on; no module reload needed.
+ */
+static bool imx327_streaming;
+
+static void imx327_apply_link_rate(void)
+{
+	unsigned int hts = mipi_891 ? IMX327_HMAX_1080P_891 : IMX327_HMAX_1080P_2LANE;
+	int i;
+
+	for (i = 0; i < N_WIN_SIZES; i++) {
+		struct sensor_win_size *w = &sensor_win_sizes[i];
+
+		w->hts = hts;
+		w->mipi_bps = (mipi_891 ? 891 : 446) * 1000 * 1000;
+		w->fps_fixed = w->pclk / (hts * w->vts);
+	}
+	imx327_hmax = hts;
+}
+
+static int mipi_891_set(const char *val, const struct kernel_param *kp)
+{
+	int ret;
+
+	if (imx327_streaming)
+		return -EBUSY;
+	ret = param_set_bool(val, kp);
+	if (!ret)
+		imx327_apply_link_rate();
+	return ret;
+}
+
+static const struct kernel_param_ops mipi_891_ops = {
+	.set = mipi_891_set,
+	.get = param_get_bool,
+};
+module_param_cb(mipi_891, &mipi_891_ops, &mipi_891, 0664);
+MODULE_PARM_DESC(mipi_891, "891 Mbit/s per lane, HMAX 2200: twice the frame rate (default off = 445.5 Mbit/s); change only while not streaming");
+
 /* ------------------------------------------------------------------------
  * Stream on/off
  */
@@ -773,6 +841,15 @@ static int sensor_reg_init(struct sensor_info *info)
 	if (ret < 0)
 		return ret;
 
+	if (mipi_891)
+		ret = imx327_write_table(sd, sensor_csi_891_regs,
+					 ARRAY_SIZE(sensor_csi_891_regs), "csi 891");
+	else
+		ret = imx327_write_table(sd, sensor_csi_445_regs,
+					 ARRAY_SIZE(sensor_csi_445_regs), "csi 445.5");
+	if (ret < 0)
+		return ret;
+
 	if (inck == 37125000)
 		ret = imx327_write_table(sd, sensor_inck_37m125_regs,
 					 ARRAY_SIZE(sensor_inck_37m125_regs), "inck 37.125");
@@ -796,7 +873,8 @@ static int sensor_reg_init(struct sensor_info *info)
 
 	sensor_write(sd, IMX327_CTRL_07, IMX327_WINMODE_1080P);
 	sensor_write(sd, IMX327_FR_FDG_SEL,
-		     IMX327_FRSEL_30FPS | (hcg_mode ? IMX327_FDG_HCG : 0));
+		     (mipi_891 ? IMX327_FRSEL_60FPS : IMX327_FRSEL_30FPS) |
+		     (hcg_mode ? IMX327_FDG_HCG : 0));
 	sensor_write(sd, IMX327_HMAX_L, hmax & 0xff);
 	sensor_write(sd, IMX327_HMAX_H, (hmax >> 8) & 0xff);
 	sensor_write(sd, IMX327_BLKLEVEL_L, blk & 0xff);
@@ -807,7 +885,9 @@ static int sensor_reg_init(struct sensor_info *info)
 	imx327_base_vts = wsize->vts;
 
 	/* Re-apply the pose and gain the user set before stream on. */
-	sensor_s_exp(sd, info->exp ? info->exp : (wsize->vts - IMX327_EXPOSURE_OFFSET) << 4);
+	sensor_s_exp(sd, info->exp ? info->exp :
+		     ((wsize->vts - IMX327_EXPOSURE_OFFSET) * hmax /
+		      IMX327_HMAX_1080P_2LANE) << 4);
 	imx327_write_gain_reg(sd, imx327_gain_reg);
 
 	if (test_pattern)
@@ -822,8 +902,9 @@ static int sensor_reg_init(struct sensor_info *info)
 	msleep(30);
 	sensor_write(sd, IMX327_XMSTA, 0x00);
 
-	sensor_print("s_fmt set width = %d, height = %d, hmax = %u, vts = %u, inck = %u\n",
-		     wsize->width, wsize->height, imx327_hmax, imx327_vts, inck);
+	sensor_print("s_fmt set width = %d, height = %d, hmax = %u, vts = %u, inck = %u, mipi %s Mbit/s\n",
+		     wsize->width, wsize->height, imx327_hmax, imx327_vts, inck,
+		     mipi_891 ? "891" : "445.5");
 
 	return 0;
 }
@@ -839,8 +920,10 @@ static int sensor_s_stream(struct v4l2_subdev *sd, int enable)
 	if (!enable) {
 		sensor_write(sd, IMX327_XMSTA, 0x01);
 		sensor_write(sd, IMX327_STANDBY, 0x01);
+		imx327_streaming = false;
 		return 0;
 	}
+	imx327_streaming = true;
 	return sensor_reg_init(info);
 }
 
