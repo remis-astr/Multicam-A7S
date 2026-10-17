@@ -185,6 +185,11 @@ class V4L2Camera:
                 self.memory = V4L2_MEMORY_MMAP
             if count < 2:
                 raise RuntimeError(f"REQBUFS : {count} tampon(s)")
+            # Le VIN ne recalcule bytesperline qu'au REQBUFS (queue_setup) :
+            # lu avant, c'est le pas de l'ouverture précédente, faux dès que
+            # la largeur change (IMX477 : 1916 puis 640...). On le relit ici.
+            _ioctl(self.fd, VIDIOC_G_FMT, fmt)
+            sizeimage, self.stride = struct.unpack_from("<II", fmt, 28)
 
             for i in range(count):
                 buf, planes = self._buffer(i)

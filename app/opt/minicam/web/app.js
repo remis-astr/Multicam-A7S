@@ -595,30 +595,36 @@ const elSensorSelect    = document.getElementById('sensor-select');
 const elBtnSensorApply  = document.getElementById('btn-sensor-apply');
 const elSensorStatus    = document.getElementById('sensor-status');
 
+const elSensorCurrent   = document.getElementById('sensor-current');
+
 async function _sensorRefresh() {
   try {
     const r = await fetch('/system/sensor');
     const j = await r.json();
-    if (!j.ok) return;
-    if (elSensorSelect.options.length === 0) {
-      j.sensors.forEach(s => {
-        const o = document.createElement('option');
-        o.value = o.textContent = s;
-        elSensorSelect.appendChild(o);
-      });
-    }
-    elSensorSelect.value = j.sensor;
+    if (!j.ok) { elSensorCurrent.textContent = `Capteur : ${j.detail || 'état indisponible'}`; return; }
+    const label = s => (j.labels && j.labels[s]) || s;
+    elSensorSelect.innerHTML = '';
+    j.sensors.forEach(s => {
+      const o = document.createElement('option');
+      o.value = s;
+      o.textContent = label(s);
+      elSensorSelect.appendChild(o);
+    });
+    elSensorSelect.value = j.overlay || j.sensor || '';
+    elSensorCurrent.textContent = `En service : ${j.sensor ? label(j.sensor) : 'aucun capteur détecté'}`
+      + (j.overlay && j.overlay !== j.sensor ? ` — overlay actif : ${label(j.overlay)}` : '');
   } catch (_) {}
 }
 
 elBtnSensorApply.addEventListener('click', async () => {
   const sensor = elSensorSelect.value;
+  const name = elSensorSelect.selectedOptions[0]?.textContent || sensor;
   if (!confirm(
-    `Confirmer le passage au capteur ${sensor} ?\n` +
-    `Le Pi0 va redémarrer. Assure-toi d'avoir déjà branché physiquement ce capteur.`
+    `Passer au capteur ${name} ?\n` +
+    `La carte va s'éteindre. Coupez ensuite l'alimentation, branchez cette caméra, puis rallumez.`
   )) return;
   elBtnSensorApply.disabled = true;
-  elSensorStatus.textContent = 'Application en cours…';
+  elSensorStatus.textContent = 'Changement en cours…';
   try {
     const r = await fetch('/system/sensor', {
       method: 'POST',
@@ -627,7 +633,7 @@ elBtnSensorApply.addEventListener('click', async () => {
     });
     const j = await r.json();
     elSensorStatus.textContent = j.ok
-      ? `Capteur ${j.sensor} appliqué — redémarrage en cours.`
+      ? `${name} choisi — la carte s'éteint. Changez la caméra, alimentation coupée, puis rallumez.`
       : `Erreur : ${j.detail}`;
     if (!j.ok) elBtnSensorApply.disabled = false;
   } catch (e) {
@@ -659,10 +665,63 @@ elTlAutoGain.addEventListener('change', () => {
 
 let tlPreviewTimer = null;
 
+// Options allsky : cochées comme la dernière fois ; débruitage grisé sans NPU/modèle
+for (const id of ['tl-allsky-video', 'tl-allsky-denoise', 'tl-allsky-streaks']) {
+  try { document.getElementById(id).checked = localStorage.getItem(id) === '1'; } catch {}
+}
+fetch('/allsky/capabilities').then(r => r.json()).then(c => {
+  const el = document.getElementById('tl-allsky-denoise');
+  if (!c.npu_denoise) { el.checked = false; el.disabled = true; el.title = 'NPU ou modèle absent'; }
+  if (!c.engine) for (const id of ['tl-allsky-video', 'tl-allsky-denoise']) document.getElementById(id).disabled = true;
+}).catch(() => {});
+
+const _KIND_ICON = { 'satellite': '🛰', 'météore': '☄', 'avion': '✈' };
+function _allskyLine(s) {
+  const parts = [];
+  if (s.has_video && s.video !== 'running' && s.video !== 'queued')
+    parts.push(`<a class="tl-video-link" href="/timelapse/sessions/${s.session_id}/video.mp4" target="_blank">▶ Vidéo</a>`);
+  else if (s.video === 'running') parts.push('Vidéo : montage en cours…');
+  else if (s.video === 'queued') parts.push('Vidéo : en attente');
+  else if (s.video === 'error') parts.push('Vidéo : erreur');
+  const c = s.streak_counts || {};
+  const n = Object.values(c).reduce((a, b) => a + b, 0);
+  if (n) parts.push(`<button class="tl-streaks-btn" data-sid="${s.session_id}">Traînées : ` +
+    Object.entries(c).map(([k, v]) => `${_KIND_ICON[k] || ''}${v}`).join(' ') + '</button>');
+  if (s.frame_count > 0 && s.video !== 'running' && s.video !== 'queued')
+    parts.push(`<button class="tl-mkvideo-btn" data-sid="${s.session_id}">${s.has_video ? 'Refaire' : 'Monter'} la vidéo</button>`);
+  return parts.length ? `<div class="gallery-info-meta tl-allsky">${parts.join(' &bull; ')}</div>` : '';
+}
+
+async function _toggleStreaks(card, sid) {
+  let box = card.querySelector('.tl-streaks');
+  if (box) { box.remove(); return; }
+  box = document.createElement('div');
+  box.className = 'tl-streaks';
+  box.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;width:100%;';
+  box.addEventListener('click', e => e.stopPropagation());
+  const list = await (await fetch(`/timelapse/sessions/${sid}/streaks`)).json();
+  for (const st of list.slice(0, 200)) {
+    const fig = document.createElement('figure');
+    fig.style.cssText = 'margin:0;font-size:11px;text-align:center;';
+    fig.innerHTML = `<img src="/timelapse/sessions/${sid}/streaks/${st.crop}" width="96" height="96" alt="" ` +
+      `title="image ${st.frame}, ${st.length} px, profil ${st.profile_cv}, trous ${st.gaps}">` +
+      `<figcaption>${_KIND_ICON[st.kind] || ''} n°${st.frame}</figcaption>`;
+    box.appendChild(fig);
+  }
+  card.appendChild(box);
+}
+
 elBtnTlStart.addEventListener('click', () => {
   const msg = { cmd: 'start_timelapse', mode: elTlMode.value, end_time: elTlEndTime.value };
   const intervalS = parseFloat(elTlInterval.value) || 0;
   if (intervalS > 0) msg.interval_s = intervalS;
+  for (const [id, key] of [['tl-allsky-video', 'allsky_video'],
+                           ['tl-allsky-denoise', 'allsky_denoise'],
+                           ['tl-allsky-streaks', 'allsky_streaks']]) {
+    const el = document.getElementById(id);
+    if (el.checked && !el.disabled) msg[key] = true;
+    try { localStorage.setItem(id, el.checked ? '1' : '0'); } catch {}
+  }
   if (elTlAutoGain.checked) {
     msg.auto_gain        = true;
     msg.auto_gain_target = parseFloat(elTlAgTarget.value) || 80;
@@ -800,11 +859,28 @@ async function _loadGallery() {
             ${_modeLabel(s.mode)} &bull; ${s.frame_count} images &bull; ${s.size_mb} Mo<br>
             Debut : ${_fmtDate(s.started_at)} &bull; Fin prog. : ${s.end_time || '—'}
           </div>
+          ${_allskyLine(s)}
         </div>
         <button class="gallery-del" data-sid="${s.session_id}" title="Supprimer">&#10005;</button>
       `;
       elGalleryList.appendChild(card);
     });
+
+    // Allsky : ces éléments n'ouvrent pas la visionneuse de la carte
+    elGalleryList.querySelectorAll('.tl-video-link').forEach(a =>
+      a.addEventListener('click', e => e.stopPropagation()));
+    elGalleryList.querySelectorAll('.tl-streaks-btn').forEach(btn =>
+      btn.addEventListener('click', e => { e.stopPropagation(); _toggleStreaks(btn.closest('.gallery-card'), btn.dataset.sid); }));
+    elGalleryList.querySelectorAll('.tl-mkvideo-btn').forEach(btn =>
+      btn.addEventListener('click', async e => {
+        e.stopPropagation();
+        const denoise = document.getElementById('tl-allsky-denoise');
+        btn.disabled = true;
+        await fetch(`/timelapse/sessions/${btn.dataset.sid}/video`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ denoise: denoise.checked && !denoise.disabled }) });
+        _loadGallery();
+      }));
 
     elGalleryList.querySelectorAll('.gallery-del').forEach(btn => {
       btn.addEventListener('click', async () => {

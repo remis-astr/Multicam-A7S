@@ -40,6 +40,9 @@ export class HistogramStrip {
 
     stop() { clearTimeout(this._timer); this._timer = null; }
 
+    /** Canevas affiché qui change (direct ↔ stack). */
+    setSource(source) { this._src = source; }
+
     update() {
         const sw = this._src.width, sh = this._src.height;
         if (!sw || !sh) { this._clear(); return; }

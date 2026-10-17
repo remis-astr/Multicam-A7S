@@ -178,6 +178,19 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
             <input type="number" id="tl-ag-max" class="value-input" min="1" max="64" step="0.5" value="16">
           </div>
         </div>
+        <div class="group-title">Traitement allsky (sur la carte)</div>
+        <div class="field check">
+          <label for="tl-allsky-video" title="À la fin de la séquence, la carte monte la vidéo avec le moteur d'AllskyStudio (même rendu que sur le PC : étirement, couleurs, pixels chauds), en tâche de fond.">Vidéo MP4 en fin de séquence</label>
+          <input type="checkbox" id="tl-allsky-video">
+        </div>
+        <div class="field check">
+          <label for="tl-allsky-denoise" title="Débruitage de chaque image de la vidéo par le NPU (~0,3 s par image 1080p). Modèle provisoire, appris au télescope : à réapprendre sur de vraies nuits allsky.">Débruitage NPU de la vidéo</label>
+          <input type="checkbox" id="tl-allsky-denoise">
+        </div>
+        <div class="field check">
+          <label for="tl-allsky-streaks" title="Chaque image est comparée à la médiane des précédentes : satellites, météores et avions sont repérés, avec une vignette par traînée (réglages provisoires).">Détection des traînées</label>
+          <input type="checkbox" id="tl-allsky-streaks">
+        </div>
         <div class="button-pair">
           <button id="btn-tl-start" class="btn-primary" disabled>Démarrer le timelapse</button>
           <button id="btn-tl-stop" class="btn-danger hidden btn-tl-stop">Arrêter</button>
@@ -248,17 +261,15 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
         <div id="led-status" class="sys-status"></div>
 
-        <!-- A7S : choix du capteur par overlay + redémarrage propres au Pi, masqués -->
-        <div hidden>
         <div class="group-title">Capteur</div>
+        <div id="sensor-current" class="sys-status"></div>
         <div class="field">
-          <label for="sensor-select">Capteur</label>
+          <label for="sensor-select">Capteur au prochain allumage</label>
           <select id="sensor-select"></select>
         </div>
-        <button id="btn-sensor-apply" class="btn-warning">Appliquer (redémarrage)</button>
-        <p class="note">Vérifiez que le bon capteur est physiquement branché avant d'appliquer : un mauvais appariement rend la caméra indisponible jusqu'à correction.</p>
+        <button id="btn-sensor-apply" class="btn-warning">Choisir et éteindre</button>
+        <p class="note">Cubie A7S : le capteur est fixé au démarrage. La carte s'éteint ; attendez l'extinction de la LED, coupez l'alimentation, branchez la caméra choisie, puis rallumez. Multicam reconnaît ensuite le capteur seul.</p>
         <div id="sensor-status" class="sys-status"></div>
-        </div>
 
         <div class="group-title">Alimentation</div>
         <div class="button-pair">

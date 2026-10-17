@@ -1,17 +1,19 @@
 #!/bin/sh
 # Install or update Multicam on the board (run as root from this folder, after
-# copying it to the board). Code in /opt/minicam, photos in /photos, state in
+# copying it to the board). Code in /opt/minicam, photos in /photos, timelapse
+# sessions in /timelapse, state in
 # /var/lib/minicam, service minicam-api (user radxa, port 8000).
 set -e
 cd "$(dirname "$0")"
-install -d -o radxa -g radxa /opt/minicam /photos /var/lib/minicam
+install -d -o radxa -g radxa /opt/minicam /photos /timelapse /var/lib/minicam
 cp -r opt/minicam/. /opt/minicam/
 # Halide preview rendering (libhalide19-dev); without it the preview uses numpy.
 if [ -d /usr/include/halide19 ]; then sh /opt/minicam/native/build.sh; fi
 chown -R radxa:radxa /opt/minicam
 install -m 644 etc/systemd/system/minicam-api.service /etc/systemd/system/
-# Limited root rights for the service: poweroff and clock (sudo), LED (udev).
+# Limited root rights for the service: poweroff, clock and sensor overlay (sudo), LED (udev).
 install -m 755 system/minicam-settime /usr/local/sbin/minicam-settime
+install -m 755 system/minicam-select-sensor /usr/local/sbin/minicam-select-sensor
 visudo -cf system/minicam.sudoers
 install -m 440 system/minicam.sudoers /etc/sudoers.d/minicam
 # Sensor link at 891 Mbit/s (applied at the next boot; set now if idle).

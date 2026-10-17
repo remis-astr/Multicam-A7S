@@ -12,7 +12,7 @@ KDIR ?= /lib/modules/$(shell uname -r)/build
 BSP  ?= $(CURDIR)/bsp
 export BSP
 
-obj-m := imx327_mipi.o
+obj-m := imx327_mipi.o imx462_mipi.o
 
 ccflags-y += -I$(BSP)/drivers/vin -I$(BSP)/drivers/vin/modules/sensor -I$(BSP)/include
 

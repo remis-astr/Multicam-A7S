@@ -438,10 +438,12 @@ class CameraController:
     def _lut_set(self) -> tuple:
         """Tables RAW -> 8 bits pour R, G, B : noir, balance des blancs,
         luminosité/contraste, gamma ~sRGB, en une seule indexation."""
-        luts = self._luts
-        if luts is not None:
-            return luts
         bits = self.raw_bits
+        luts = self._luts
+        # tables propres à la profondeur du mode (IMX477 : RAW12 natif,
+        # RAW10 binné, noir 256 ou 64) : à refaire quand elle change
+        if luts is not None and luts[0].size == 2 ** bits:
+            return luts
         black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
         x = np.arange(2 ** bits, dtype=np.float32)
         lin = np.clip((x - black) / (2 ** bits - 1 - black), 0.0, None)

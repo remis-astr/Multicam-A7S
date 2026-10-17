@@ -4,13 +4,12 @@ import asyncio
 import json
 import logging
 import os
-import re
 import subprocess
 import time
 import urllib.request
 from pathlib import Path
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import Request, APIRouter, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Any
@@ -18,15 +17,11 @@ from typing import Any
 from minicam.api.routes_guide import guide_source_host
 from minicam.api.routes_preview import start_capture_loop
 from minicam.api.routes_timelapse import run_timelapse
-from minicam.camera.sensors import SENSOR_PROFILES, get_sensor_profile
 from minicam.config import load_config
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-_CAMERA_CONFIG_PATH = Path("/etc/minicam/config.toml")
-_BOOT_CONFIG_PATH = Path("/boot/firmware/config.txt")
-_OVERLAY_RE = re.compile(r"^dtoverlay=imx\d+.*$", re.MULTILINE)
 
 
 def _health() -> dict[str, Any]:
@@ -279,81 +274,56 @@ async def system_led_set(state: str) -> JSONResponse:
     return JSONResponse({"ok": True, "on": state == "on"})
 
 
-def _write_camera_sensor_config(sensor: str) -> None:
-    """Update (or create) the [camera] sensor key in /etc/minicam/config.toml."""
-    text = _CAMERA_CONFIG_PATH.read_text() if _CAMERA_CONFIG_PATH.exists() else ""
-    if "[camera]" not in text:
-        prefix = text.rstrip() + "\n\n" if text.strip() else ""
-        text = prefix + f'[camera]\nsensor = "{sensor}"\n'
-    elif re.search(r'^\s*sensor\s*=', text, re.MULTILINE):
-        text = re.sub(r'^\s*sensor\s*=.*$', f'sensor = "{sensor}"', text, count=1, flags=re.MULTILINE)
-    else:
-        text = re.sub(r'(\[camera\]\s*\n)', rf'\1sensor = "{sensor}"\n', text, count=1)
-    subprocess.run(
-        ["sudo", "mkdir", "-p", str(_CAMERA_CONFIG_PATH.parent)],
-        check=True, capture_output=True,
-    )
-    subprocess.run(
-        ["sudo", "tee", str(_CAMERA_CONFIG_PATH)],
-        input=text.encode(), check=True, capture_output=True,
-    )
-
-
-def _write_boot_overlay(dtoverlay: str) -> None:
-    """Swap the active camera dtoverlay line in /boot/firmware/config.txt.
-
-    Only takes effect after a reboot — the kernel driver bound to the CSI
-    port is fixed at boot. Refuses to guess if the active-overlay line isn't
-    found exactly once, rather than risk corrupting the boot config.
-    """
-    text = _BOOT_CONFIG_PATH.read_text()
-    matches = _OVERLAY_RE.findall(text)
-    if len(matches) != 1:
-        raise ValueError(
-            f"{len(matches)} ligne(s) dtoverlay=imx* active(s) trouvée(s) dans "
-            f"{_BOOT_CONFIG_PATH} (attendu: 1) — édition manuelle requise"
-        )
-    new_text = _OVERLAY_RE.sub(f"dtoverlay={dtoverlay}", text, count=1)
-    subprocess.run(
-        ["sudo", "cp", str(_BOOT_CONFIG_PATH), str(_BOOT_CONFIG_PATH) + ".bak"],
-        check=True, capture_output=True,
-    )
-    subprocess.run(
-        ["sudo", "tee", str(_BOOT_CONFIG_PATH)],
-        input=new_text.encode(), check=True, capture_output=True,
-    )
-
-
 class _SensorBody(BaseModel):
     sensor: str
 
 
+_SENSOR_TOOL = "/usr/local/sbin/minicam-select-sensor"
+_SENSOR_LABELS = {
+    "imx327": "IMX327 (Innomaker)", "imx462": "IMX462",
+    "imx477": "IMX477 (caméra HQ)", "imx585": "IMX585 (StarlightEye)",
+    "imx678": "IMX678 (StarlightEye)", "imx662": "IMX662 (StarlightEye)",
+}
+
+
+def _sensor_overlays() -> tuple[str | None, list[str]]:
+    """(capteur de l'overlay actif, capteurs dont l'overlay est installé)."""
+    out = subprocess.run([_SENSOR_TOOL, "--list"], capture_output=True, text=True, timeout=10).stdout
+    active, available = None, []
+    for line in out.splitlines():
+        name, _, state = line.partition(" ")
+        if name in _SENSOR_LABELS:
+            available.append(name)
+            if state == "active":
+                active = name
+    return active, sorted(set(available), key=list(_SENSOR_LABELS).index)
+
+
 @router.get("/system/sensor")
-async def system_sensor_status() -> JSONResponse:
-    cfg = load_config()
-    current = cfg["camera"].get("sensor", "imx327")
-    return JSONResponse({"ok": True, "sensor": current, "sensors": list(SENSOR_PROFILES)})
+async def system_sensor_status(request: Request) -> JSONResponse:
+    """Cubie A7S : le capteur est choisi par l'overlay du device tree, pris en
+    compte au démarrage ; Multicam détecte ensuite le driver chargé."""
+    try:
+        active, available = _sensor_overlays()
+    except (OSError, subprocess.SubprocessError) as e:
+        return JSONResponse({"ok": False, "detail": f"{_SENSOR_TOOL} : {e}"}, status_code=500)
+    camera = getattr(request.app.state, "camera", None)
+    return JSONResponse({"ok": True, "sensor": getattr(camera, "sensor", None), "overlay": active,
+                         "sensors": available, "labels": _SENSOR_LABELS})
 
 
 @router.post("/system/sensor")
 async def system_sensor_set(body: _SensorBody) -> JSONResponse:
-    # Cubie A7S : pas de config.txt du Pi, pas de redémarrage logiciel, et
-    # seul l'IMX327 a un driver. Changer de capteur = overlay dans /boot/dtbo.
-    return JSONResponse({"ok": False, "detail": "changement de capteur non disponible sur la Cubie A7S"},
-                        status_code=501)
-    try:
-        profile = get_sensor_profile(body.sensor)
-    except ValueError as e:
-        return JSONResponse({"ok": False, "detail": str(e)}, status_code=400)
-    try:
-        _write_camera_sensor_config(profile.name)
-        _write_boot_overlay(profile.dtoverlay)
-    except (subprocess.CalledProcessError, ValueError, OSError) as e:
-        detail = e.stderr.decode().strip() if isinstance(e, subprocess.CalledProcessError) else str(e)
-        return JSONResponse({"ok": False, "detail": detail}, status_code=500)
-    asyncio.get_event_loop().call_later(1.0, lambda: subprocess.Popen(["sudo", "systemctl", "reboot"]))
-    log.info("Sensor switch to %s requested — rebooting", profile.name)
-    return JSONResponse({"ok": True, "sensor": profile.name, "action": "reboot"})
+    """Active l'overlay du capteur choisi puis éteint la carte : on change la
+    caméra pendant que l'alimentation est coupée (pas de redémarrage logiciel)."""
+    if body.sensor not in _SENSOR_LABELS:
+        return JSONResponse({"ok": False, "detail": f"capteur inconnu : {body.sensor}"}, status_code=400)
+    r = subprocess.run(["sudo", "-n", _SENSOR_TOOL, body.sensor], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return JSONResponse({"ok": False, "detail": (r.stderr or r.stdout).strip()}, status_code=500)
+    asyncio.get_event_loop().call_later(2.0, lambda: subprocess.Popen(["sudo", "systemctl", "poweroff"]))
+    log.info("Sensor switch to %s: overlay set, powering off", body.sensor)
+    return JSONResponse({"ok": True, "sensor": body.sensor, "action": "poweroff"})
 
 
 @router.post("/system/reboot")

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Camera sensor of the Cubie A7S for Multicam: enable the overlay of one
+# sensor (/boot/dtbo/cubie-a7s-<sensor>.dtbo), disable the others, regenerate
+# extlinux.conf. Takes effect at the next power-on (no soft reboot on this
+# board). Called through sudo by the service; only these names are accepted.
+#   minicam-select-sensor --list          active and available overlays
+#   minicam-select-sensor imx477
+# Same logic as scripts/board/select-sensor.sh of the A7S repo; backup
+# overlays (*.bak) are never touched.
+set -e
+D=/boot/dtbo
+if [ "$1" = --list ]; then
+	for f in "$D"/cubie-a7s-imx*.dtbo "$D"/cubie-a7s-imx*.dtbo.disabled; do
+		[ -e "$f" ] || continue
+		n=$(basename "$f"); s=${n#cubie-a7s-}; s=${s%%.*}
+		case "$n" in *.disabled) echo "$s available" ;; *) echo "$s active" ;; esac
+	done
+	exit 0
+fi
+case "$1" in
+imx327|imx462|imx477|imx585|imx678|imx662) s=$1 ;;
+*) echo "usage: minicam-select-sensor --list | imx327|imx462|imx477|imx585|imx678|imx662" >&2; exit 2 ;;
+esac
+want=$D/cubie-a7s-$s.dtbo
+if [ ! -e "$want" ] && [ ! -e "$want.disabled" ]; then
+	echo "overlay $s not installed (drivers/install.sh of the A7S repo)" >&2
+	exit 1
+fi
+for f in "$D"/cubie-a7s-imx*.dtbo; do
+	[ -e "$f" ] && [ "$f" != "$want" ] && mv "$f" "$f.disabled"
+done
+[ -e "$want" ] || mv "$want.disabled" "$want"
+u-boot-update >/dev/null
+grep -q "fdtoverlays.*cubie-a7s-$s.dtbo" /boot/extlinux/extlinux.conf
+sync
+echo "$s selected"

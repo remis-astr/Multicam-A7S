@@ -63,8 +63,21 @@ MODULE_AUTHOR("Remi Sanderre");
 MODULE_DESCRIPTION("A low-level driver for IMX327 sensors (RAW, Allwinner VIN)");
 MODULE_LICENSE("GPL");
 
+/*
+ * The same source builds imx462_mipi.ko (imx462_mipi.c defines IMX462): the
+ * IMX462 shares the IMX290 register map, timing and modes, and differs only
+ * by its global init block and a 72 dB gain ceiling (Pi driver: models
+ * IMX327LQR / IMX462LQR of imx290.c).
+ */
+#ifdef IMX462
+#define SENSOR_NAME		"imx462_mipi"
+#define V4L2_IDENT_SENSOR	0x0462
+#define SENSOR_LABEL		"IMX462"
+#else
 #define SENSOR_NAME		"imx327_mipi"
 #define V4L2_IDENT_SENSOR	0x0327
+#define SENSOR_LABEL		"IMX327"
+#endif
 
 /* ------------------------------------------------------------------------
  * Registers (names from mainline imx290.c)
@@ -104,8 +117,13 @@ MODULE_LICENSE("GPL");
  * then digital up to 69 dB total (reg 230), 0.3 dB/step. 240 = 72 dB is the
  * IMX290's ceiling, not this sensor's.
  */
+#ifdef IMX462
+#define IMX327_GAIN_REG_MAX	240
+#define IMX327_GAIN_Q4_MAX	(3981 << 4)	/* 10^(72/20) = 3981x */
+#else
 #define IMX327_GAIN_REG_MAX	230
 #define IMX327_GAIN_Q4_MAX	(2818 << 4)	/* 10^(69/20) = 2818x */
+#endif
 #define IMX327_HMAX_1080P_2LANE	4400	/* 30 fps at 445.5 Mbit/s/lane */
 #define IMX327_HMAX_1080P_891	2200	/* 60 fps at 891 Mbit/s/lane */
 #define IMX327_HMAX_MAX		0xffff
@@ -155,11 +173,26 @@ static struct regval_list sensor_default_regs[] = {
 	{0x3012, 0x64},
 	{0x3013, 0x00},
 
+#ifdef IMX462
+	/* IMX462 specific (imx290_global_init_settings_462) */
+	{0x300f, 0x00}, {0x3010, 0x21}, {0x3011, 0x02}, {0x3016, 0x09},
+	{0x3070, 0x02}, {0x3071, 0x11}, {0x309b, 0x10}, {0x309c, 0x22},
+	{0x30a2, 0x02}, {0x30a6, 0x20}, {0x30a8, 0x20}, {0x30aa, 0x20},
+	{0x30ac, 0x20}, {0x30b0, 0x43}, {0x3119, 0x9e}, {0x311c, 0x1e},
+	{0x311e, 0x08}, {0x3128, 0x05}, {0x313d, 0x83}, {0x3150, 0x03},
+	{0x317e, 0x00}, {0x32b8, 0x50}, {0x32b9, 0x10}, {0x32ba, 0x00},
+	{0x32bb, 0x04}, {0x32c8, 0x50}, {0x32c9, 0x10}, {0x32ca, 0x00},
+	{0x32cb, 0x04}, {0x332c, 0xd3}, {0x332d, 0x10}, {0x332e, 0x0d},
+	{0x3358, 0x06}, {0x3359, 0xe1}, {0x335a, 0x11}, {0x3360, 0x1e},
+	{0x3361, 0x61}, {0x3362, 0x10}, {0x33b0, 0x50}, {0x33b2, 0x1a},
+	{0x33b3, 0x04},
+#else
 	/* IMX327 specific (imx290_global_init_settings_327) */
 	{0x3011, 0x02},
 	{0x309e, 0x4a},
 	{0x309f, 0x4a},
 	{0x313b, 0x61},
+#endif
 
 	/* 12-bit A/D and output (imx290_12bit_settings) */
 	{0x3005, 0x01},			/* ADBIT */
@@ -610,7 +643,7 @@ static int sensor_detect(struct v4l2_subdev *sd)
 		sensor_err("no answer on I2C\n");
 		return -ENODEV;
 	}
-	sensor_print("IMX327 probe: reg 0x319a/0x319b = 0x%02x%02x\n", id_h, id_l);
+	sensor_print(SENSOR_LABEL " probe: reg 0x319a/0x319b = 0x%02x%02x\n", id_h, id_l);
 	return 0;
 }
 

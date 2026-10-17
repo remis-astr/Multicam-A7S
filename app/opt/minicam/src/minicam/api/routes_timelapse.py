@@ -12,9 +12,10 @@ from typing import Any
 import cv2
 import numpy as np
 from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 from minicam.api.routes_capture import _write_fits, cv2_bayer_code, fits_black_level, unpack_raw
+from minicam.allsky import night
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -65,6 +66,10 @@ async def list_sessions() -> JSONResponse:
                 "frame_count": len(files),
                 "size_mb": round(total_size / 1_000_000, 1),
                 "has_preview": (d / "preview.jpg").exists(),
+                # Allsky (minicam.allsky.night) : vidéo et traînées
+                "video": info.get("video"),
+                "has_video": (d / "timelapse.mp4").exists(),
+                "streak_counts": info.get("streak_counts"),
             })
     return JSONResponse(sessions)
 
@@ -231,6 +236,8 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             if ok:
                 jpeg_bytes = buf.tobytes()
                 (session_dir / f"{idx:08d}.jpg").write_bytes(jpeg_bytes)
+            if getattr(app.state, "tl_night", None) is not None:
+                app.state.tl_night.on_frame(idx, bgr=data)
 
         elif mode == "isp_png":
             img = data
@@ -240,6 +247,8 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             ok_j, j_buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok_j:
                 jpeg_bytes = j_buf.tobytes()
+            if getattr(app.state, "tl_night", None) is not None:
+                app.state.tl_night.on_frame(idx, bgr=img)
 
         elif mode == "raw_fits":
             # data = (raw_array, metadata) — packed Bayer RAW, no ISP processing
@@ -251,6 +260,8 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             fits_bytes = _write_fits(unpacked, meta, instrument=camera.sensor, bayer_pattern=bayer_pattern,
                                      black_level=fits_black_level(meta, bits, camera.profile), bit_depth=bits)
             (session_dir / f"{idx:08d}.fits").write_bytes(fits_bytes)
+            if getattr(app.state, "tl_night", None) is not None:
+                app.state.tl_night.on_frame(idx, raw=unpacked)
             scaled = np.clip(unpacked >> (bits - 8), 0, 255).astype(np.uint8)
             h, w = scaled.shape
             preview = cv2.resize(scaled, (800, int(h * 800 / w))) if w > 800 else scaled
@@ -292,7 +303,14 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
 
     session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
     session_dir = TIMELAPSE_DIR / session_id
-    session_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        session_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        # sans cela la tâche échouait en silence (A7S : /timelapse absent)
+        log.error("Timelapse : impossible de créer %s : %s", session_dir, e)
+        _broadcast_nowait(app, {"cmd": "tl_error", "detail": f"dossier {session_dir} : {e}"})
+        app.state.tl_task = None
+        return
     end_dt = _end_datetime(end_str)
 
     session_info: dict = {
@@ -308,6 +326,11 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     if interval_s > 0:
         session_info["interval_s"] = interval_s
     (session_dir / "session_info.json").write_text(json.dumps(session_info))
+
+    # Allsky : traînées pendant la séquence, vidéo MP4 à la fin (options de la page)
+    app.state.tl_night = None
+    if any(params.get(k) for k in ("allsky_video", "allsky_streaks")):
+        app.state.tl_night = night.NightSession(session_dir, camera.bayer_pattern, params)
 
     app.state.tl_running = True
     app.state.tl_last_jpeg = None
@@ -366,7 +389,11 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
             # Auto-gain: measure brightness of the just-captured frame and adjust
             # gain for the next one.
             if auto_gain:
-                if mode == "raw_fits":
+                if mode == "raw_fits" and frame_data[0].dtype == np.uint16:
+                    # A7S : RAW déjà dépaqueté (uint16) — moyenne sous-échantillonnée
+                    # ramenée sur 8 bits, comme les autres modes.
+                    mean_lum = float(frame_data[0][::8, ::8].mean()) / 2 ** (camera.raw_bits - 8) + 1e-6
+                elif mode == "raw_fits":
                     # Quick brightness estimate straight from the packed bytes,
                     # skipping the sub-byte LSB group (last byte of each pack
                     # group): those "coarse" bytes already approximate
@@ -454,6 +481,75 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     finally:
         app.state.tl_running = False
         app.state.tl_task = None
+        if getattr(app.state, "tl_night", None) is not None:
+            try:
+                app.state.tl_night.finish()
+            except Exception:
+                log.exception("allsky : fin de session")
+            app.state.tl_night = None
         if not _sent_terminal:
             _broadcast_nowait(app, {"cmd": "tl_done", "session": session_id, "frames": frame_count})
         await loop.run_in_executor(None, camera.restore_preview_settings)
+
+
+# --- Allsky : vidéo et traînées d'une session ---------------------------------
+def _session_dir(sid: str) -> Path | None:
+    if "/" in sid or "\\" in sid or ".." in sid:
+        return None
+    path = TIMELAPSE_DIR / sid
+    return path if path.is_dir() else None
+
+
+@router.get("/timelapse/sessions/{sid}/video.mp4")
+async def session_video(sid: str) -> Response:
+    path = _session_dir(sid)
+    if path is None or not (path / "timelapse.mp4").exists():
+        return Response(status_code=404)
+    return FileResponse(path / "timelapse.mp4", media_type="video/mp4",
+                        filename=f"timelapse_{sid}.mp4")
+
+
+@router.post("/timelapse/sessions/{sid}/video")
+async def session_make_video(request: Request, sid: str) -> JSONResponse:
+    """(Re)monte la vidéo d'une session terminée. Corps JSON : {"denoise": bool}."""
+    path = _session_dir(sid)
+    if path is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    tl = getattr(request.app.state, "tl_session", None)
+    if getattr(request.app.state, "tl_running", False) and tl and tl.get("session_id") == sid:
+        return JSONResponse({"error": "séquence en cours"}, status_code=409)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    denoise = bool(body.get("denoise")) and night.npu_model_available()
+    night.queue_video(path, request.app.state.camera.bayer_pattern, denoise)
+    return JSONResponse({"queued": sid, "denoise": denoise})
+
+
+@router.get("/timelapse/sessions/{sid}/streaks")
+async def session_streaks(sid: str) -> JSONResponse:
+    path = _session_dir(sid)
+    if path is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    f = path / "streaks.json"
+    return JSONResponse(json.loads(f.read_text()) if f.exists() else [])
+
+
+@router.get("/timelapse/sessions/{sid}/streaks/{name}")
+async def session_streak_crop(sid: str, name: str) -> Response:
+    path = _session_dir(sid)
+    if path is None or "/" in name or ".." in name or not name.endswith(".jpg"):
+        return Response(status_code=404)
+    f = path / "streaks" / name
+    if not f.exists():
+        return Response(status_code=404)
+    return Response(content=f.read_bytes(), media_type="image/jpeg",
+                    headers={"Cache-Control": "max-age=3600"})
+
+
+@router.get("/allsky/capabilities")
+async def allsky_capabilities() -> JSONResponse:
+    return JSONResponse({"npu_denoise": night.npu_model_available(),
+                         "engine": night.ALLSKY_APP.exists(),
+                         "settings": night.SETTINGS.exists()})

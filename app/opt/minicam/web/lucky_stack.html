@@ -165,6 +165,8 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
   <section class="view" aria-label="Aperçu du stack">
     <div class="viewport" id="preview-box">
       <canvas id="stack-canvas"></canvas>
+      <canvas id="live-canvas" hidden></canvas>
+      <span id="live-chip" class="view-chip" style="position:absolute;left:12px;bottom:12px;z-index:2;max-width:calc(100% - 24px);" hidden></span>
       <span id="preview-placeholder" class="placeholder">En attente d'images…</span>
       <div class="view-banner">
         <div id="gpu-warn" class="warn-box hidden">
@@ -173,6 +175,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
       </div>
       <div class="view-tools">
+        <button id="btn-live" aria-pressed="true" title="Direct de la caméra avant le lancement de l'empilement, avec les réglages de la page : seules les images retenues par la présélection de la carte si elle est active, toutes sinon">Direct</button>
         <button id="btn-zoom" aria-pressed="false" title="Taille réelle (1 pixel = 1 pixel) ou ajustée à la fenêtre">1:1</button>
         <button id="btn-fullscreen" aria-label="Plein écran" title="Plein écran">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
@@ -336,6 +339,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 
 <script type="module">
 import { StreamingStacker } from './stacker.js';
+import { LivePreview } from './lucky_live.js';
 import { initShell } from './ui_shell.js';
 import { HistogramStrip, StatusBar } from './ui_widgets.js';
 import { SerFileSource, readSerHeader } from './ser_file_source.js';
@@ -491,7 +495,11 @@ btnSerClear.addEventListener('click', () => {
 let stacker   = null;
 // Dernier stack arrêté : reste affiché et réglable (ondelettes, étirement, export).
 let lastStacker = null;
-const view = () => stacker ?? lastStacker;
+// Direct avant lancement : rendu par un stacker non démarré (liveView), qui
+// reçoit les réglages d'étirement tant que le direct est montré.
+let liveView  = null;
+let liveShown = false;
+const view = () => stacker ?? (liveShown ? liveView : lastStacker);
 let totalSeen = 0;
 let accepted  = 0;
 
@@ -826,11 +834,87 @@ function updateStats() {
         `Exposition : ${expS} s  |  Gain moy. : ${gainM}` + preselLine();
 }
 
+// Direct avant le lancement (lucky_live.js) : même flux et mêmes réglages que
+// l'empilement, donc les images retenues par la présélection de la carte.
+const liveCanvas = document.getElementById('live-canvas');
+const elLiveChip = document.getElementById('live-chip');
+const btnLive    = document.getElementById('btn-live');
+const live = new LivePreview(liveCanvas, (t) => { elLiveChip.textContent = t; }, {
+    render: (img, meta, lock) => liveView?.showFrame(img, lock),
+    stretch: (sample, lock) => liveView?.liveStretchParams(sample, lock) ?? null,
+});
+// Réglages d'étirement (balance, percentiles, β, gamma) : direct et stack
+function displayOptions() {
+    const { lo, hi, beta } = stretchValues();
+    return { awb: elAwb.checked, stretchLow: lo, stretchHigh: hi, stretchBeta: beta,
+             gamma: parseFloat(elGamma.value), discWhite: true };
+}
+function applyDisplay(s) {
+    const o = displayOptions();
+    s.setAWB(o.awb);
+    s.setStretch(o.stretchLow, o.stretchHigh, o.stretchBeta);
+    s.setGamma(o.gamma);
+}
+let liveWanted = true;
+try { liveWanted = localStorage.getItem('lucky.live') !== '0'; } catch {}
+
+function liveSettings() {
+    return {
+        wsUrl: WS_RAW, roi: parseRoi(elRoi.value), bitDepth: parseInt(elBitDepth.value),
+        format: elFormat.value, compression: elCompression.value,
+        preselect: parseFloat(elPreselect.value) || 0,
+    };
+}
+function liveOff() {
+    live.stop();
+    if (liveShown && lastStacker) applyDisplay(lastStacker);
+    liveShown = false;
+    liveCanvas.hidden = true;
+    elLiveChip.hidden = true;
+    canvas.hidden = false;
+    histStrip.setSource(canvas);
+}
+async function liveSync() {
+    btnLive.setAttribute('aria-pressed', String(liveWanted));
+    const on = liveWanted && !stacker && !elSerFile.files[0];
+    if (!on) {
+        liveOff();
+        if (!lastStacker) placeholder.style.display = '';
+        return;
+    }
+    if (!liveView) {
+        liveView = new StreamingStacker({ mode: 'lucky', canvas: liveCanvas, options: displayOptions() });
+        liveView.addEventListener('settings', () => live.relock());
+    }
+    else if (!liveShown) applyDisplay(liveView);
+    liveShown = true;
+    canvas.hidden = true;
+    liveCanvas.hidden = false;
+    histStrip.setSource(liveCanvas);
+    elLiveChip.hidden = false;
+    placeholder.style.display = 'none';
+    if (live.running) return;
+    elLiveChip.textContent = 'Direct · connexion…';
+    try { await live.start(liveSettings()); }
+    catch (e) { elLiveChip.textContent = `Direct indisponible : ${e.message}`; }
+}
+btnLive.addEventListener('click', () => {
+    liveWanted = !liveWanted;
+    try { localStorage.setItem('lucky.live', liveWanted ? '1' : '0'); } catch {}
+    liveSync();
+});
+for (const el of [elRoi, elBitDepth, elFormat, elCompression, elPreselect]) {
+    el.addEventListener('change', () => { if (live.running) live.update(liveSettings()); });
+}
+elSerFile.addEventListener('change', () => liveSync());
+liveSync();
+
 // Start stacking
 btnStart.addEventListener('click', async () => {
     // Un stack déjà en cours (double clic…) serait orphelin : flux /ws/raw et
     // workers continueraient sans pouvoir être arrêtés.
     if (stacker) { stacker.stop(); stacker = null; }
+    liveOff();   // le direct cède le flux /ws/raw à l'empilement
     if (isMp4(elSerFile.files[0]) && !mp4Header) {
         elStats.textContent = elMp4Info.textContent || 'Vidéo illisible';
         return;
@@ -959,6 +1043,7 @@ btnStop.addEventListener('click', async () => {
     elStatus.textContent = 'Déconnecté';
     _resetUI();
     btnReset.disabled = false;
+    liveSync();
 });
 
 btnReset.addEventListener('click', () => {
@@ -973,7 +1058,7 @@ btnReset.addEventListener('click', () => {
 });
 
 btnSavePng.addEventListener('click', () => {
-    savePng(canvas, `lucky_${formatDate()}.png`);
+    savePng(liveShown ? liveCanvas : canvas, `lucky_${formatDate()}.png`);
 });
 
 btnSaveFits.addEventListener('click', async () => {

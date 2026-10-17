@@ -11,8 +11,11 @@ envoi Wi-Fi, catalogue GoTo, guidage. Ce qui change est en dessous :
 libcamera/Picamera2 et l'ISP du Pi sont remplacés par une **capture V4L2
 directe** du VIN Allwinner et un **rendu couleur logiciel** (OpenCV, Halide).
 
-État au 16 octobre 2026 : capteur **IMX327** (module Innomaker) validé de
-bout en bout, en 1080p, 540p et 480p.
+État au 17 octobre 2026 : capteurs **IMX327** (module Innomaker, 1080p,
+540p, 480p) et **IMX477** (caméra HQ, 13 modes jusqu'à 4056×3040) validés
+de bout en bout. Drivers IMX462, IMX585, IMX678 et IMX662 écrits, pas encore
+essayés sur la carte. Timelapse allsky avec vidéo MP4, débruitage sur le
+NPU et détection des traînées sur la carte.
 
 ---
 
@@ -38,6 +41,7 @@ bout en bout, en 1080p, 540p et 480p.
 |---|---|---|
 | Carte | Radxa Cubie A7S, 4 Go | Debian 13 CLI de Radxa, kernel BSP `6.6.98-5-aw2511` |
 | Capteur | Innomaker CAM-MIPI327RAW (Sony IMX327, 1920×1080, 12 bits, RGGB) | Oscillateur 74,25 MHz et régulateurs sur le module ; I2C à l'adresse 0x1a |
+| Capteur (autre) | Raspberry Pi HQ Camera (Sony IMX477, 4056×3040, 12 bits) | Alimentée par PE8 (broche 11 de la nappe), répond 173 ms après la mise sous tension ; 2 voies à 900 Mb/s |
 | Nappe | 15 → 31 broches « même côté » (type ROCK 5, v1.1) | Connecteur caméra 31 broches de l'A7S (J5) : CSI1 / MIPI1, I2C sur TWI3 (PE3/PE4) |
 | Carte SD | UHS-I (SDR104) | 88 Mo/s en lecture, 68 Mo/s en écriture mesurés |
 | Refroidissement | Dissipateur bien fixé, idéalement ventilateur 5 V | Le SoC dépasse 60 °C (seuil de bridage) sans dissipateur efficace |
@@ -57,6 +61,8 @@ bout en bout, en 1080p, 540p et 480p.
 | Photo PNG, galerie photos (PNG, FITS, SER, téléchargement) | Oui |
 | Timelapse (RAW FITS, JPEG, PNG) | Oui (même code que Multicam) |
 | Live Stack, Lucky Stack (flux `/ws/raw`) | Oui |
+| Direct avant lancement (Live Stack, Lucky Stack) | Oui, avec l'étirement et les couleurs de la page ; pose et gain visibles |
+| Timelapse allsky : vidéo MP4 en fin de séquence, débruitage NPU, traînées | Oui (moteur AllskyStudio sur la carte) ; modèle de débruitage provisoire |
 | Présélection Lucky Stack sur la carte | Oui, toutes les images analysées (60 / 112 / 125 i/s) |
 | Enregistrement SER sur la carte (8 ou 16 bits, ROI) | Oui, tampon RAM vidé vers la SD (~72 Mo/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |
@@ -64,8 +70,10 @@ bout en bout, en 1080p, 540p et 480p.
 | Point d'accès Wi-Fi `MULTICAM` | Oui, Wi-Fi 6 (HE), 5 GHz, 80 MHz |
 | Éteindre depuis la page, LED | Oui |
 | Redémarrer depuis la page | **Non** : impossible sur cette carte (voir Pièges) |
-| Choix du capteur, Wi-Fi client, mode INDI | Masqués : propres au Pi |
-| Autres capteurs (IMX462, IMX477, IMX585…) | Pas encore : un driver et un overlay par capteur |
+| Choix du capteur (page Système) | Oui : change l'overlay actif, puis arrêt et cycle d'alimentation |
+| Wi-Fi client, mode INDI | Masqués : propres au Pi |
+| IMX477 (caméra HQ) | Oui : 13 modes aux cadences calculées, 12 Mpx en RAW |
+| IMX462, IMX585, IMX678, IMX662 | Drivers et overlays prêts (modes de recadrage de Multicam), non essayés |
 
 ---
 
@@ -101,8 +109,9 @@ centre par Multicam (960 et 640 pixels).
 des blancs (compensation propre au Pi) ; ici l'ordre Bayer RGGB est vérifié
 et les champs sont dans le bon sens.
 
-**Page Système** : pas de redémarrage logiciel (remplacé par une note), pas
-de choix du capteur, pas de gestion Wi-Fi client (wlan0 sert au point
+**Page Système** : pas de redémarrage logiciel (remplacé par une note) ; le
+choix du capteur active l'overlay voulu (`minicam-select-sensor`) puis éteint
+la carte, à rallumer par un cycle d'alimentation ; pas de gestion Wi-Fi client (wlan0 sert au point
 d'accès), pas de mode INDI. Le bouton LED pilote les deux LED de la carte
 (verte « sys » et bleue « user »).
 
@@ -166,6 +175,19 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
   dans le code mais n'est plus utilisé par l'aperçu.
 - **Balance des blancs automatique** : moyennes des plans R, G, B du RAW
   sous-échantillonné, gains lissés d'une image à l'autre.
+- **Direct avant lancement** (`web/lucky_live.js`) : même flux `/ws/raw` et
+  mêmes réglages que l'empilement. Chaque image est réduite d'un pixel par
+  carré de Bayer et affichée avec l'étirement de la page : en Lucky Stack, les
+  paramètres (percentiles, balance, courbe) sont calculés sur un échantillon
+  et appliqués par un shader WebGPU (2,9 i/s en 4056×3040, limite du Wi-Fi) ;
+  en Live Stack, rendu complet du stacker sur le CPU. Quand pose ou gain
+  changent, l'étirement est figé pour que le changement se voie ; bouger un
+  réglage d'affichage le recale.
+- **Allsky** (`minicam/allsky/`) : en fin de timelapse, la carte monte la
+  vidéo MP4 avec le moteur d'AllskyStudio (chargé sans interface), débruite
+  les images sur le NPU (DnCNN, `opt/minicam/npu/dncnn.nb`, appelé par
+  ctypes sur `libNBGlinker.so` du système, 0,42 s par image 1080p) et détecte
+  les traînées (satellites, météores) avec des vignettes.
 - **Boucle d'aperçu** : 10 i/s (la page interroge toutes les 100 ms), en
   pause quand aucun client ne demande d'image depuis 3 s.
 
@@ -186,8 +208,13 @@ app/                         application (installée dans /opt/minicam)
     api/                     routes HTTP et WebSocket (reprises de Multicam, adaptées)
   opt/minicam/native/        rendu de l'aperçu en Halide (develop_gen.cpp, build.sh)
   opt/minicam/web/           interface web de Multicam (adaptée : page Système, balance des blancs)
-driver/imx327/               driver imx327_mipi (DKMS) + en-têtes du VIN (bsp/) + install.sh
-overlay/                     overlay device tree de l'IMX327 + install.sh
+  opt/minicam/allsky/        moteur AllskyStudio (copie de allsky_app.py)
+  opt/minicam/npu/           modèle de débruitage compilé pour le NPU
+driver/install.sh            installe tous les drivers (DKMS) et les overlays (désactivés)
+driver/imx327/               imx327_mipi + imx462_mipi + en-têtes du VIN (bsp/)
+driver/starvis2/             imx585_mipi, imx678_mipi, imx662_mipi (code commun starvis2_mipi.c)
+driver/imx477/               imx477_mipi (caméra HQ)
+overlay/                     overlays device tree des capteurs, install.sh (IMX327), select-sensor.sh
 network/multicam-ap/         point d'accès MULTICAM (hostapd + dnsmasq) + install.sh
 tools/rawcap/                capture RAW → FITS en ligne de commande (diagnostic)
 ```
@@ -218,15 +245,18 @@ apt-get install -y --no-install-recommends dkms cpp device-tree-compiler \
 de kernel : `systemctl poweroff`, couper puis remettre l'alimentation
 (voir Pièges), et vérifier `uname -r`.
 
-### 2. Driver du capteur
+### 2. Drivers des capteurs
 
 ```sh
-sh driver/imx327/install.sh
+sh driver/install.sh
 ```
 
-Le module est construit par DKMS (reconstruit à chaque nouveau kernel).
-Puis arrêt et cycle d'alimentation : **ne jamais recharger le module à
-chaud**.
+Trois paquets DKMS (reconstruits à chaque nouveau kernel) : `imx327-mipi`
+(IMX327, IMX462), `starvis2-mipi` (IMX585, IMX678, IMX662) et `imx477-mipi`.
+Les overlays des capteurs sont installés désactivés
+(`/boot/dtbo/cubie-a7s-<capteur>.dtbo.disabled`) ; un driver n'est chargé que
+si l'overlay actif le nomme. Puis arrêt et cycle d'alimentation : **ne jamais
+recharger un module de capteur à chaud**.
 
 ### 3. Overlay
 
@@ -236,7 +266,9 @@ sh overlay/install.sh
 
 Compile `cubie-a7s-imx327.dtso` vers `/boot/dtbo/cubie-a7s-imx327.dtbo` et
 régénère `/boot/extlinux/extlinux.conf`. Brancher la nappe carte éteinte,
-puis démarrer. Vérification :
+puis démarrer. Pour un autre capteur (après l'étape 2) :
+`sh overlay/select-sensor.sh imx477` (ou depuis la page Système), puis arrêt
+et cycle d'alimentation. Vérification :
 
 ```sh
 dmesg | grep "IMX327 probe"      # reg 0x319a/0x319b = 0x07d0
@@ -266,9 +298,10 @@ présent, installe les droits limités et active le service `minicam-api`.
 La même commande sert aux mises à jour.
 
 Droits accordés sans mot de passe à l'utilisateur `radxa`, et **seulement
-ceux-là** (`/etc/sudoers.d/minicam`) : `systemctl poweroff` et
+ceux-là** (`/etc/sudoers.d/minicam`) : `systemctl poweroff`,
 `/usr/local/sbin/minicam-settime` (mise à l'heure depuis le navigateur,
-n'accepte qu'un nombre de secondes). Les LED passent par une règle udev
+n'accepte qu'un nombre de secondes) et `/usr/local/sbin/minicam-select-sensor`
+(choix du capteur, n'accepte que les noms de capteurs connus). Les LED passent par une règle udev
 (groupe `video`).
 
 ### Outil de diagnostic
@@ -371,9 +404,12 @@ Sur la carte, IMX327 en RAW 12 bits :
   sur l'IMX327 ; jamais essayé.
 - **Redémarrage logiciel** : test décisif non fait (retirer les modes UHS de
   la SD dans le device tree de base).
-- **Autres capteurs** : un module DKMS + un overlay + un profil dans
-  `sensors.py` par capteur. Le dépôt itssme (IMX477 sur Cubie A7A) montre la
-  voie pour l'IMX477.
+- **IMX462, IMX585, IMX678, IMX662** : à essayer sur la carte.
+- **IMX477** : linéarité de la pose vérifiée (×¼, ×2) ; poses longues et gain
+  numérique à mesurer.
+- **Débruiteur NPU** : appris sur des stacks au télescope ; à réapprendre sur
+  de vraies nuits allsky (FITS RAW + darks), puis classifieur de traînées sur
+  le NPU.
 - **Relais de guidage vers le M8S** : code de Multicam conservé, non essayé
   sur l'A7S.
 
@@ -383,6 +419,8 @@ Sur la carte, IMX327 en RAW 12 bits :
 
 - Application : copie de **Multicam** (`remis-astr/Multicam`, commit
   `b2f71cd`, dossier `opt/minicam` et service `minicam-api`), puis portage.
+  `app/opt/minicam/allsky/allsky_app.py` : copie d'AllskyStudio
+  (`remis-astr/AllskyStudio`, commit `ca95a57`).
   Le détail pas à pas (un commit par étape, mesures et essais) est dans le
   dépôt de travail du projet Cubie A7S.
 - Driver `imx327_mipi` : GPL-2.0-or-later. Écrit pour le VIN Allwinner à
@@ -391,7 +429,11 @@ Sur la carte, IMX327 en RAW 12 bits :
   l'`imx307_mipi.c` d'Allwinner (timing 2 voies à 445,5 Mb/s). En-têtes du
   VIN dans `driver/imx327/bsp/` : sous-ensemble de `radxa/allwinner-bsp`
   (branche `cubie-aiot-v1.5.0`, commit `6d5e93b`, GPL-2.0), absents des
-  paquets `linux-headers-*-aw2511`.
+  paquets `linux-headers-*-aw2511`. Drivers `starvis2` et `imx477` : même
+  cadre ; tables de registres extraites par `extract_tables.py` des drivers
+  Raspberry Pi utilisés par Multicam (GPL-2.0) : `will127534/imx585-v4l2-driver`
+  et ses équivalents IMX678/IMX662 (Will Whang), `imx477.c` de
+  `raspberrypi/linux` avec les modes de recadrage de Multicam.
 - `fzstd` (décompression zstd dans le navigateur) : voir
   `app/opt/minicam/web/LICENSE-fzstd`.
 - Vignettes du catalogue GoTo : Wikimedia Commons, auteur et licence

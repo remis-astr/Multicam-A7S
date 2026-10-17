@@ -76,11 +76,11 @@ function meanBrightness(float32Buf, w, h) {
 
 // black : niveau de noir du capteur (0–1), retiré avant les moyennes — sinon
 // le piédestal, identique sur les 3 canaux, tire les gains vers 1.
-function computeAWBGains(float32Buf, w, h, black = 0) {
+function computeAWBGains(float32Buf, w, h, black = 0, step = 16) {
     const rgba = new Float32Array(float32Buf);
     const n    = w * h;
     let sumR = 0, sumG = 0, sumB = 0, count = 0;
-    for (let i = 0; i < n; i += 16) {
+    for (let i = 0; i < n; i += step) {
         const r = rgba[i*4] - black, g = rgba[i*4+1] - black, b = rgba[i*4+2] - black;
         // Ignore le fond quasi noir (bruit de lecture) pour ne pas biaiser
         // la moyenne — même seuil que meanBrightness().
@@ -305,52 +305,24 @@ function applyObjectSaturation(d, n, amount, thr) {
 // Preview stretch : percentiles sur échantillon 1/16, LUT arcsinh, rendu canvas
 // ---------------------------------------------------------------------------
 
-// gamma : exposant appliqué après l'étirement (> 1 assombrit les tons moyens
-// et fait ressortir les détails d'une planète claire ; 1 = inchangé).
-// discWhite : point blanc = percentile `high` des pixels de l'objet (> 30 %
-// de son niveau max au-dessus du fond) et non de toute l'image — sinon, sur
-// une petite planète, le 99,9 % de l'image tombe dans le disque et ses zones
-// claires partent au blanc. black : niveau de noir du capteur (0–1), retiré
-// avant la balance des blancs (le piédestal multiplié par les gains R/B
-// teintait le fond).
-function stretchToCanvas(float32Buf, w, h, canvas, low, high, beta = 0, awbGains = null,
-                         contrast = 0, clahe = 0, saturation = 1, bgNeutral = false,
-                         removeGreen = false, localContrast = 0,
-                         gamma = 1, discWhite = false, black = 0, objSat = null) {
-    const rgba = new Float32Array(float32Buf);
-    const n    = w * h;
-    // Fond neutre : médianes R, G, B ramenées à leur moyenne (retire la
-    // dominante du ciel ; additif, n'affecte pas les rapports des étoiles)
-    if (bgNeutral) {
-        // tableaux typés : tri numérique natif, ~10× plus rapide qu'Array.sort
-        const cap = Math.ceil(n / 16);
-        const ch = [new Float32Array(cap), new Float32Array(cap), new Float32Array(cap)];
-        let cnt = 0;
-        for (let i = 0; i < n; i += 16) {
-            if (rgba[i*4+3] <= 0) continue;   // pixel jamais couvert (stack ciel profond)
-            ch[0][cnt] = rgba[i*4]; ch[1][cnt] = rgba[i*4+1]; ch[2][cnt] = rgba[i*4+2]; cnt++;
-        }
-        if (cnt) {
-            const med = ch.map((a) => a.subarray(0, cnt).sort()[cnt >> 1]);
-            const m = (med[0] + med[1] + med[2]) / 3;
-            for (let i = 0; i < n; i++) {
-                rgba[i*4] -= med[0] - m; rgba[i*4+1] -= med[1] - m; rgba[i*4+2] -= med[2] - m;
-            }
-        }
-    }
+// Paramètres de l'étirement manuel : percentiles sur un pixel sur `step`,
+// LUT 8 bits (arcsinh, gamma, contraste), gains de balance. Partagés par
+// stretchToCanvas et le direct WebGPU de Lucky Stack (lucky_live.js).
+function manualStretchParams(rgba, n, low, high, beta, awbGains, contrast, gamma, discWhite, black,
+                             step = 16) {
     const [gR, gG, gB] = awbGains ?? [1, 1, 1];
 
     // Percentiles de luminance (échantillon 1/16 pour rapidité). Sans
     // discWhite, sur la luminance AVANT balance des blancs (historique, Live
     // Stack : gains proches de 1 sur des images déjà équilibrées).
-    const all = new Float32Array(Math.ceil(n / 16));
+    const all = new Float32Array(Math.ceil(n / step));
     // discWhite : point blanc sur le canal le plus haut APRÈS les gains de
     // balance des blancs. Sur un RAW (vert dominant, gains R/B nettement > 1),
     // un point blanc pris sur la luminance avant les gains laissait R et B
     // dépasser : les zones claires de la planète partaient au blanc.
     const peaks = discWhite ? new Float32Array(all.length) : null;
     let ns = 0;
-    for (let i = 0; i < n; i += 16) {
+    for (let i = 0; i < n; i += step) {
         const lum = 0.299 * rgba[i*4] + 0.587 * rgba[i*4+1] + 0.114 * rgba[i*4+2];
         if (lum <= 0) continue;
         if (peaks) {
@@ -362,7 +334,7 @@ function stretchToCanvas(float32Buf, w, h, canvas, low, high, beta = 0, awbGains
         }
         ns++;
     }
-    if (!ns) return;
+    if (!ns) return null;
     const samples = all.subarray(0, ns).sort();
     const lo  = samples[Math.max(0, Math.floor(low  * samples.length))];
     let   hi  = samples[Math.min(samples.length - 1, Math.floor(high * samples.length))];
@@ -398,9 +370,49 @@ function stretchToCanvas(float32Buf, w, h, canvas, low, high, beta = 0, awbGains
         lut[i]     = Math.min(255, Math.round(s * 255));
     }
 
+    return { lo, scale: (LUT - 1) / rng, lut, gains: [gR, gG, gB] };
+}
+
+// gamma : exposant appliqué après l'étirement (> 1 assombrit les tons moyens
+// et fait ressortir les détails d'une planète claire ; 1 = inchangé).
+// discWhite : point blanc = percentile `high` des pixels de l'objet (> 30 %
+// de son niveau max au-dessus du fond) et non de toute l'image — sinon, sur
+// une petite planète, le 99,9 % de l'image tombe dans le disque et ses zones
+// claires partent au blanc. black : niveau de noir du capteur (0–1), retiré
+// avant la balance des blancs (le piédestal multiplié par les gains R/B
+// teintait le fond).
+function stretchToCanvas(float32Buf, w, h, canvas, low, high, beta = 0, awbGains = null,
+                         contrast = 0, clahe = 0, saturation = 1, bgNeutral = false,
+                         removeGreen = false, localContrast = 0,
+                         gamma = 1, discWhite = false, black = 0, objSat = null, fixed = null) {
+    const rgba = new Float32Array(float32Buf);
+    const n    = w * h;
+    // Fond neutre : médianes R, G, B ramenées à leur moyenne (retire la
+    // dominante du ciel ; additif, n'affecte pas les rapports des étoiles)
+    if (bgNeutral) {
+        // tableaux typés : tri numérique natif, ~10× plus rapide qu'Array.sort
+        const cap = Math.ceil(n / 16);
+        const ch = [new Float32Array(cap), new Float32Array(cap), new Float32Array(cap)];
+        let cnt = 0;
+        for (let i = 0; i < n; i += 16) {
+            if (rgba[i*4+3] <= 0) continue;   // pixel jamais couvert (stack ciel profond)
+            ch[0][cnt] = rgba[i*4]; ch[1][cnt] = rgba[i*4+1]; ch[2][cnt] = rgba[i*4+2]; cnt++;
+        }
+        if (cnt) {
+            const med = ch.map((a) => a.subarray(0, cnt).sort()[cnt >> 1]);
+            const m = (med[0] + med[1] + med[2]) / 3;
+            for (let i = 0; i < n; i++) {
+                rgba[i*4] -= med[0] - m; rgba[i*4+1] -= med[1] - m; rgba[i*4+2] -= med[2] - m;
+            }
+        }
+    }
+    // fixed : paramètres d'un rendu précédent (direct, pose ou gain changés)
+    const P = fixed ?? manualStretchParams(rgba, n, low, high, beta, awbGains, contrast, gamma, discWhite, black);
+    if (!P) return null;
+    const { lo, scale, lut, gains } = P;
+    const LUT = lut.length;
+
     // Rendu via LUT (lookup seul par pixel — ~5 ms pour 1920×1080)
-    const scale = (LUT - 1) / rng;
-    const gains = [gR, gG, gB];
     canvas.width  = w;
     canvas.height = h;
     const idata = new ImageData(w, h);
@@ -419,6 +431,7 @@ function stretchToCanvas(float32Buf, w, h, canvas, low, high, beta = 0, awbGains
     applySaturation(d, n, saturation);
     if (objSat) applyObjectSaturation(d, n, objSat.amount, objSat.threshold);
     canvas.getContext('2d').putImageData(idata, 0, 0);
+    return P;
 }
 
 // Étirement automatique (auto_stretch.js) : arcsinh à couleurs préservées,
@@ -428,9 +441,10 @@ function stretchToCanvas(float32Buf, w, h, canvas, low, high, beta = 0, awbGains
 // la finition lourde passe par le worker (StreamingStacker._fxRender).
 function autoStretchToCanvas(float32Data, w, h, canvas, state, key,
                              { target = null, localContrast = 0, removeGreen = false,
-                               count = 1, clahe = 0, saturation = 1, objSat = null, fx = null } = {}) {
+                               count = 1, clahe = 0, saturation = 1, objSat = null, fx = null,
+                               params = null } = {}) {
     const rgba = float32Data instanceof Float32Array ? float32Data : new Float32Array(float32Data);
-    const p = autoStretchParams(rgba, w, h, state, key, target, { count });
+    const p = params ?? autoStretchParams(rgba, w, h, state, key, target, { count });
     if (!p) return null;
     const idata = new ImageData(w, h);
     if (fx && (fx.hdr > 0 || fx.converge > 0 || fx.chroma > 0)) {
@@ -1523,10 +1537,46 @@ export class StreamingStacker extends EventTarget {
         this._render();
     }
 
+    /**
+     * Affiche une image hors empilement (direct avant lancement, page Live
+     * Stack) avec les réglages d'affichage de ce stacker, non démarré :
+     * img = { data: float32 RGBA noir retiré, unités 0–1 sur 16 bits, width, height }.
+     */
+    showFrame(img, lock = false) {
+        // lock : pose ou gain changés depuis le dernier réglage d'affichage ;
+        // l'étirement du dernier rendu est gardé tel quel (unités absolues),
+        // sinon il compenserait le changement et l'image ne bougerait pas.
+        this._fixed = lock ? { auto: this.lastAutoStretch, manual: this._lastManual } : null;
+        this._lastSnap = img;
+        this._blackLevel = 0;
+        this._render();
+    }
+
+    /**
+     * Direct WebGPU : paramètres de l'étirement manuel calculés sur un
+     * échantillon (même format que showFrame, tous ses pixels comptent), à
+     * appliquer pixel par pixel par le GPU. null quand un réglage demande le
+     * rendu complet (étirement auto, fond neutre, contraste, saturation…).
+     */
+    liveStretchParams(sample, lock = false) {
+        if (this._stretchMode !== 'manual' || this._bgNeutral || this._contrast > 0 || this._removeGreen
+            || this._localContrast > 0 || this._saturation !== 1 || this._objSat?.amount > 0
+            || this._postActive) return null;
+        if (lock && this._liveP) return this._liveP;
+        if (!sample) return null;
+        const { data, width: w, height: h } = sample;
+        const awb = this._awbEnabled ? computeAWBGains(data, w, h, 0, 1) : null;
+        return this._liveP = manualStretchParams(data, w * h, this._stretchLow, this._stretchHigh, this._stretchBeta,
+                                   awb, this._contrast, this._gamma, this._discWhite, 0, 1);
+    }
+
     // Re-rendu du dernier snapshot quand un réglage d'affichage change (même
     // stack terminé) ; les mouvements de curseur rapprochés sont regroupés.
     // setTimeout plutôt que requestAnimationFrame, suspendu onglet masqué.
     _scheduleRender() {
+        // réglage d'affichage changé : le direct recale son étirement
+        this._fixed = null;
+        this.dispatchEvent(new CustomEvent('settings'));
         if (!this._lastSnap || this._renderPending) return;
         this._renderPending = true;
         setTimeout(() => { this._renderPending = false; this._render(); }, 0);
@@ -1551,14 +1601,16 @@ export class StreamingStacker extends EventTarget {
                 target: this._stretchTarget, localContrast: this._localContrast,
                 removeGreen: this._removeGreen, count: Math.max(1, this._stackedCount),
                 clahe: post ? this._clahe : 0, saturation: this._saturation, objSat: this._objSat, fx,
+                params: this._fixed?.auto ?? null,
             });
             this.lastFx = fx.hdr > 0 || fx.converge > 0 || fx.chroma > 0
                 ? { backend: 'cpu', ms: performance.now() - t0 } : null;
         } else {
-            stretchToCanvas(sharpened, w, h, this._canvas, this._stretchLow, this._stretchHigh,
+            this._lastManual = stretchToCanvas(sharpened, w, h, this._canvas, this._stretchLow, this._stretchHigh,
                             this._stretchBeta, awbGains, this._contrast, post ? this._clahe : 0,
                             this._saturation, this._bgNeutral, this._removeGreen, this._localContrast,
-                            this._gamma, this._discWhite, this._blackLevel, this._objSat);
+                            this._gamma, this._discWhite, this._blackLevel, this._objSat,
+                            this._fixed?.manual ?? null) ?? this._lastManual;
         }
         this.dispatchEvent(new CustomEvent('preview'));
     }
@@ -1586,8 +1638,8 @@ export class StreamingStacker extends EventTarget {
     async _fxRender({ data, w, h, snap, post }) {
         const fx = this._fx;
         const rgba = data instanceof Float32Array ? data : new Float32Array(data);
-        const p = autoStretchParams(rgba, w, h, this._autoState, snap, this._stretchTarget,
-                                    { count: Math.max(1, this._stackedCount) });
+        const p = this._fixed?.auto ?? autoStretchParams(rgba, w, h, this._autoState, snap, this._stretchTarget,
+                                                         { count: Math.max(1, this._stackedCount) });
         if (!p) return;
         const I = stretchLum(rgba, w, h, p), t0 = performance.now();
         let r;

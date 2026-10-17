@@ -129,6 +129,8 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
   <section class="view" aria-label="Aperçu du stack">
     <div class="viewport" id="preview-box">
       <canvas id="stack-canvas"></canvas>
+      <canvas id="live-canvas" hidden></canvas>
+      <span id="live-chip" class="view-chip" style="position:absolute;left:12px;bottom:12px;z-index:2;max-width:calc(100% - 24px);" hidden></span>
       <span id="preview-placeholder" class="placeholder">En attente d'images…</span>
       <div class="view-banner">
         <div id="gpu-warn" class="warn-box hidden">
@@ -137,6 +139,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
       </div>
       <div class="view-tools">
+        <button id="btn-live" aria-pressed="true" title="Direct de la caméra avant le lancement, avec l'étirement et les réglages de couleur de la page (demi-résolution, une image par carré de Bayer)">Direct</button>
         <button id="btn-zoom" aria-pressed="false" title="Taille réelle (1 pixel = 1 pixel) ou ajustée à la fenêtre">1:1</button>
         <button id="btn-fullscreen" aria-label="Plein écran" title="Plein écran">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
@@ -368,6 +371,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 import { initShell } from './ui_shell.js';
 import { HistogramStrip, StatusBar } from './ui_widgets.js';
 import { StreamingStacker } from './stacker.js';
+import { LivePreview } from './lucky_live.js';
 import { DngFileSource } from './dng_file_source.js';
 import { FitsFileSource } from './fits_file_source.js';
 import { detectGpu, ControlWs, savePng, saveFits, formatDate, wsUrl,
@@ -407,7 +411,11 @@ let stacker     = null;
 // Stack arrêté, gardé pour l'affichage : les réglages d'image (étirement,
 // saturation, fond neutre) et les exports restent actifs après ■ Arrêter.
 let lastStacker = null;
-const view = () => stacker ?? lastStacker;
+// Direct avant lancement : rendu par un stacker non démarré (liveView), qui
+// reçoit les réglages d'affichage tant que le direct est montré.
+let liveView    = null;
+let liveShown   = false;
+const view = () => stacker ?? (liveShown ? liveView : lastStacker);
 let seqRunning  = false;
 
 let seqTarget   = 0;
@@ -859,6 +867,98 @@ btnDngClear.addEventListener('click', () => {
     btnDngClear.classList.add('hidden');
 });
 
+// Réglages d'affichage communs au stack et au direct
+function displayOptions() {
+    const { lo, hi } = stretchValues();
+    return {
+        stretchLow:  lo,
+        stretchHigh: hi,
+        stretchBeta: betaVal(),
+        saturation:  parseInt(elSaturation.value) / 100,
+        bgNeutral:   elBgNeutral.checked,
+        stretchMode:   elStretchMode.value,
+        stretchTarget: stretchTarget(),
+        localContrast: lcAmount(),
+        removeGreen:   elRemoveGreen.checked,
+        fx:            fxOpts(),
+    };
+}
+// Réglages changés sur l'une des vues pendant que l'autre était montrée
+function applyDisplay(s) {
+    const o = displayOptions();
+    s.setStretch(o.stretchLow, o.stretchHigh, o.stretchBeta);
+    s.setSaturation(o.saturation);
+    s.setBgNeutral(o.bgNeutral);
+    s.setStretchMode(o.stretchMode);
+    s.setStretchTarget(o.stretchTarget);
+    s.setLocalContrast(o.localContrast);
+    s.setRemoveGreen(o.removeGreen);
+    s.setRenderFx(o.fx);
+    s.setObjectSaturation(objSatOpts());
+}
+
+// Direct avant le lancement : même flux /ws/raw que l'empilement (RAW, ROI
+// de la page), chaque image affichée avec l'étirement et les couleurs de la
+// page. Après ■ Arrêter, le stack reste affiché ; « Direct » bascule entre les deux.
+const liveCanvas = document.getElementById('live-canvas');
+const elLiveChip = document.getElementById('live-chip');
+const btnLive    = document.getElementById('btn-live');
+const live = new LivePreview(liveCanvas, (t) => { elLiveChip.textContent = t; }, {
+    render: (img, meta, lock) => liveView?.showFrame(img, lock),
+});
+let liveWanted = true;
+try { liveWanted = localStorage.getItem('live.direct') !== '0'; } catch {}
+
+function liveSettings() {
+    return { wsUrl: WS_RAW, roi: parseRoi(elRoi.value), bitDepth: null, format: 'raw',
+             compression: null, preselect: 0 };
+}
+function liveHide() {
+    live.stop();
+    liveShown = false;
+    liveCanvas.hidden = true;
+    elLiveChip.hidden = true;
+    canvas.hidden = false;
+    histStrip.setSource(canvas);
+    btnLive.setAttribute('aria-pressed', 'false');
+}
+async function liveSync() {
+    const on = liveWanted && !stacker;
+    if (!on) {
+        const was = liveShown;
+        liveHide();
+        if (was && lastStacker) applyDisplay(lastStacker);
+        if (!lastStacker) placeholder.style.display = '';
+        return;
+    }
+    btnLive.setAttribute('aria-pressed', 'true');
+    if (!liveView) {
+        liveView = new StreamingStacker({ mode: 'live', canvas: liveCanvas, options: displayOptions() });
+        liveView.setObjectSaturation(objSatOpts());
+        liveView.addEventListener('preview', () => { showTarget(); showFxState(); });
+        liveView.addEventListener('settings', () => live.relock());
+    } else if (!liveShown) {
+        applyDisplay(liveView);
+    }
+    liveShown = true;
+    canvas.hidden = true;
+    liveCanvas.hidden = false;
+    elLiveChip.hidden = false;
+    histStrip.setSource(liveCanvas);
+    placeholder.style.display = 'none';
+    if (live.running) return;
+    elLiveChip.textContent = 'Direct · connexion…';
+    try { await live.start(liveSettings()); }
+    catch (e) { elLiveChip.textContent = `Direct indisponible : ${e.message}`; }
+}
+btnLive.addEventListener('click', () => {
+    liveWanted = !liveShown;
+    try { localStorage.setItem('live.direct', liveWanted ? '1' : '0'); } catch {}
+    liveSync();
+});
+elRoi.addEventListener('change', () => { if (live.running) live.update(liveSettings()); });
+liveSync();
+
 // Start / Stop
 btnStart.addEventListener('click', async () => {
     btnStart.classList.add('hidden');
@@ -871,22 +971,13 @@ btnStart.addEventListener('click', async () => {
     elStatus.className   = 'badge connecting';
     elStatus.textContent = 'Connexion flux…';
 
-    const { lo, hi } = stretchValues();
+    liveHide();   // le direct cède le flux /ws/raw à l'empilement
     lastStacker = null;
     stacker = new StreamingStacker({
         mode:    'live',
         canvas,
         options: {
-            stretchLow:  lo,
-            stretchHigh: hi,
-            stretchBeta: betaVal(),
-            saturation:  parseInt(elSaturation.value) / 100,
-            bgNeutral:   elBgNeutral.checked,
-            stretchMode:   elStretchMode.value,
-            stretchTarget: stretchTarget(),
-            localContrast: lcAmount(),
-            removeGreen:   elRemoveGreen.checked,
-            fx:            fxOpts(),
+            ...displayOptions(),
             // Alignement sur les étoiles : détection + triangles + rotation/translation (dso_stacker.js)
             // Case décochée : même empilement ciel profond, sans recalage
             // (monture guidée) — pixels chauds, verts, bruit de ligne, rejet σ inclus.
@@ -1001,12 +1092,13 @@ btnReset.addEventListener('click', () => {
         placeholder.style.display = '';
         const ctx = canvas.getContext('2d');
         ctx?.clearRect(0, 0, canvas.width, canvas.height);
+        liveSync();
     }
     updateStats();
 });
 
 btnSavePng.addEventListener('click', () => {
-    savePng(canvas, `live_${formatDate()}.png`);
+    savePng(liveShown ? liveCanvas : canvas, `live_${formatDate()}.png`);
 });
 
 btnSaveFits.addEventListener('click', async () => {
