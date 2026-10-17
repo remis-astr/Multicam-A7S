@@ -62,6 +62,22 @@ FOURCC = {
     "GRBG": 0x32314142,  # 'BA12'
     "GBRG": 0x32314247,  # 'GB12'
 }
+# RAW10 (modes binnés de l'IMX477) : livré lui aussi sur 16 bits, 0..1023
+FOURCC10 = {
+    "RGGB": 0x30314752,  # 'RG10'
+    "BGGR": 0x30314742,  # 'BG10'
+    "GRBG": 0x30314142,  # 'BA10'
+    "GBRG": 0x30314247,  # 'GB10'
+}
+
+
+def find_sensor(names) -> str | None:
+    """Premier capteur de `names` dont le subdev V4L2 existe (le driver de
+    l'A7S s'appelle <capteur>_mipi, chargé selon l'overlay actif)."""
+    for name in names:
+        if find_subdev(name + "_mipi"):
+            return name
+    return None
 
 _FMT_SIZE = 208
 _PARM_SIZE = 204
@@ -103,10 +119,11 @@ class V4L2Camera:
     def __init__(self, width: int, height: int, bayer: str = "RGGB",
                  device: str = "/dev/video0", subdev: str | None = None,
                  sensor_prefix: str = "imx327", buffers: int = 8, fps: int = 1000,
-                 userptr: bool = True) -> None:
+                 userptr: bool = True, bits: int = 12) -> None:
         self.width = width
         self.height = height
         self.bayer = bayer
+        self.bits = bits
         self.device = device
         self.subdev = subdev or find_subdev(sensor_prefix)
         self.nbuffers = buffers
@@ -145,7 +162,8 @@ class V4L2Camera:
             fmt = bytearray(_FMT_SIZE)
             struct.pack_into("<I", fmt, 0, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
             struct.pack_into("<IIII", fmt, 8, self.width, self.height,
-                             FOURCC[self.bayer], V4L2_FIELD_NONE)
+                             (FOURCC10 if self.bits == 10 else FOURCC)[self.bayer],
+                             V4L2_FIELD_NONE)
             _ioctl(self.fd, VIDIOC_S_FMT, fmt)
             _ioctl(self.fd, VIDIOC_G_FMT, fmt)
             w, h = struct.unpack_from("<II", fmt, 8)

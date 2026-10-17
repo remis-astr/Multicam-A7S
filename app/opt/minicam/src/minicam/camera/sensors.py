@@ -149,6 +149,13 @@ IMX462 = SensorProfile(
     black_level=3840,
 )
 
+# Cubie A7S: driver imx477_mipi (drivers/imx477 of the A7S repo, the Pi
+# planetary driver's register tables), same mode sizes as below; readout
+# rotated 180 degrees by the driver (flip=3) as libcamera does on the Pi, so
+# BGGR here too. Binned modes RAW10 (VIN delivers 0..1023 on 16 bits).
+# Untested on the A7S; 4056-wide modes probably need the A733's paired ISP
+# path (itssme's bring-up).
+#
 # Native full res is 4056x3040 (12.3 MP) — far too heavy to JPEG-encode live
 # at preview framerate on a Pi Zero 2 W, so the fast raw_modes below stay at
 # modest sizes while `raw_size` keeps the full sensor resolution for the
@@ -218,22 +225,30 @@ IMX477 = SensorProfile(
     black_level=4096,
 )
 
-# Starvis 2 sensors (IMX585/IMX678/IMX662): out-of-tree drivers by Will Whang
-# (StarlightEye), installed via DKMS (/usr/src/imx*-0.0.1), and a patched
-# libcamera (will127534 fork, /usr/local) that has their cam helpers and
-# tuning files — the Debian libcamera does not know them, hence the extra
-# PYTHONPATH entry in minicam-api.service. Only the stock driver modes for
-# now (12-bit, no custom crop modes yet); every width is already a multiple
-# of 4 (unicam stride rule, see IMX477 above). The overlays default to 4 CSI
-# lanes: ",2lane" is mandatory on the Pi Zero 2 W. Bayer labels are the
-# driver's unflipped RGGB default — unverified on real hardware.
+# Starvis 2 sensors (IMX585/IMX678/IMX662) on the Cubie A7S: drivers
+# imx585_mipi / imx678_mipi / imx662_mipi (drivers/starvis2 of the A7S repo,
+# from Will Whang's Pi drivers), 2 lanes at 891 Mbit/s by default. Besides
+# the Pi's full-field modes, centered native-resolution "planetary" crops
+# read by the sensor's window cropping mode (fewer lines and pixels, hence
+# faster): 1916x1080 (not 1920: the VIN picks a mode by size alone and
+# 1920x1080 is the binned mode), 1280x720, 640x480. Estimated rates at
+# 891 Mbit/s (to measure): IMX585/678 binned and native 15 fps, crops
+# ~58 / 125 / 237 fps; IMX662 30 / 63 / 173 fps. Black level 50 in the
+# BLKLEVEL register = 200 in 12-bit = 3200 here. Bayer: the drivers'
+# unflipped RGGB — unverified on real hardware. Light modes first: the
+# default mode is raw_modes[0].
+_STARVIS2_4K_MODES = [
+    RawMode("1080p_bin", (1920, 1080), "SRGGB12_CSI2P", binned=True),
+    RawMode("1080p",     (1916, 1080), "SRGGB12_CSI2P", binned=False),
+    RawMode("720p",      (1280, 720),  "SRGGB12_CSI2P", binned=False),
+    RawMode("640x480",   (640, 480),   "SRGGB12_CSI2P", binned=False),
+    RawMode("native",    (3840, 2160), "SRGGB12_CSI2P", binned=False),
+]
+
 IMX585 = SensorProfile(
     name="imx585",
-    raw_modes=[
-        RawMode("1080p_bin", (1928, 1090), "SRGGB12_CSI2P", binned=True),
-        RawMode("native",    (3856, 2180), "SRGGB12_CSI2P", binned=False),
-    ],
-    raw_size=(3856, 2180),
+    raw_modes=_STARVIS2_4K_MODES,
+    raw_size=(3840, 2160),
     raw_format="SRGGB12_CSI2P",
     gain_max=64.0,
     dtoverlay="imx585,2lane",
@@ -242,11 +257,8 @@ IMX585 = SensorProfile(
 
 IMX678 = SensorProfile(
     name="imx678",
-    raw_modes=[
-        RawMode("1080p_bin", (1928, 1090), "SRGGB12_CSI2P", binned=True),
-        RawMode("native",    (3856, 2180), "SRGGB12_CSI2P", binned=False),
-    ],
-    raw_size=(3856, 2180),
+    raw_modes=_STARVIS2_4K_MODES,
+    raw_size=(3840, 2160),
     raw_format="SRGGB12_CSI2P",
     gain_max=64.0,
     dtoverlay="imx678,2lane",
@@ -256,9 +268,11 @@ IMX678 = SensorProfile(
 IMX662 = SensorProfile(
     name="imx662",
     raw_modes=[
-        RawMode("1080p", (1936, 1100), "SRGGB12_CSI2P", binned=False),
+        RawMode("1080p",   (1920, 1080), "SRGGB12_CSI2P", binned=False),
+        RawMode("720p",    (1280, 720),  "SRGGB12_CSI2P", binned=False),
+        RawMode("640x480", (640, 480),   "SRGGB12_CSI2P", binned=False),
     ],
-    raw_size=(1936, 1100),
+    raw_size=(1920, 1080),
     raw_format="SRGGB12_CSI2P",
     gain_max=64.0,
     dtoverlay="imx662,2lane",

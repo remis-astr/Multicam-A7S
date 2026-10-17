@@ -26,7 +26,7 @@ TARGET_FPS = 10
 PREVIEW_MAX_WIDTH = 2028
 
 # Sans client (page fermée, onglet Live/Lucky Stack…), la boucle ne produit
-# plus d'aperçu : sur l'A7S, ~10 ms de CPU par image même en demi-résolution.
+# plus d'aperçu : sur l'A7S, ~40 ms de CPU par image en 1080p.
 # Elle repart à la première demande (/preview_frame.jpg renvoie 503 d'ici là).
 PREVIEW_IDLE_S = 3.0
 
@@ -46,7 +46,7 @@ def _downscale_for_preview(frame):
 def _capture_preview_jpeg(camera: Any) -> bytes | None:
     """Capture + réduction + encodage, dans le thread pool : l'encodage JPEG
     ne doit pas bloquer la boucle asyncio (HTTP et WebSockets)."""
-    # A7S : demi-résolution sans dématriçage (CameraController.capture_preview)
+    # A7S : pleine résolution, dématriçage OpenCV (CameraController.capture_preview)
     frame = _downscale_for_preview(camera.capture_preview())
     ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, MJPEG_QUALITY])
     return buf.tobytes() if ok else None

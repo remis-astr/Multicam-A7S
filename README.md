@@ -50,7 +50,7 @@ bout en bout, en 1080p, 540p et 480p.
 
 | Fonction | État sur l'A7S |
 |---|---|
-| Aperçu en direct (page principale) | Oui, couleur, demi-résolution, 10 i/s |
+| Aperçu en direct (page principale) | Oui, couleur, pleine résolution, 10 i/s |
 | Pose 0,1 ms – 120 s, gain ×1 – ×64 | Oui, pose exacte de 0,1 s à 115 s (mesurée) |
 | Modes 1080p / 540p / 480p | Oui, 60 / 112 / 125 i/s sans image perdue (comme le Pi) |
 | Photo FITS (RAW 12 bits, BAYERPAT, EXPTIME, GAIN, BLKLEVEL) | Oui |
@@ -122,7 +122,7 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
                           ├─ fonctions de rappel  → présélection Lucky (camera/request.py),
                           │                         enregistrement SER (api/routes_ser.py)
                           ├─ capture_frame()      → PNG, timelapse : tables + dématriçage OpenCV
-                          └─ capture_preview()    → aperçu : demi-résolution en Halide (native/)
+                          └─ capture_preview()    → aperçu : même rendu, pleine résolution
                                 │
                         FastAPI / uvicorn (port 8000) ──► navigateur (WebGPU / CPU)
 ```
@@ -160,11 +160,10 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
   UTC par image.
 - **Rendu couleur** : trois tables de 4096 entrées (R, G, B) font en une
   seule passe noir (240), balance des blancs, luminosité/contraste et gamma
-  ~sRGB ; puis dématriçage OpenCV (pleine résolution) ou, pour l'aperçu,
-  chaque carré 2×2 donne un pixel (R, moyenne des G, B). L'aperçu passe par
-  une bibliothèque Halide (`native/libdevelop.so`, compilée sur la carte,
-  identique au bit près à la version numpy, 1,6 ms par image) ; sans elle,
-  repli automatique sur numpy.
+  ~sRGB ; puis dématriçage OpenCV en pleine résolution, pour les photos
+  comme pour l'aperçu. Le rendu demi-résolution en Halide
+  (`native/libdevelop.so` : chaque carré 2×2 donne un pixel, 1,6 ms) reste
+  dans le code mais n'est plus utilisé par l'aperçu.
 - **Balance des blancs automatique** : moyennes des plans R, G, B du RAW
   sous-échantillonné, gains lissés d'une image à l'autre.
 - **Boucle d'aperçu** : 10 i/s (la page interroge toutes les 100 ms), en
@@ -318,9 +317,9 @@ Sur la carte, IMX327 en RAW 12 bits :
 | Noir, bruit de lecture (gain 0) | 240,4 ; 0,9 niveau |
 | Capture V4L2 en Python (USERPTR) | 16 % d'un cœur à 60 i/s en 1080p en copiant toutes les images, 0 perte |
 | Copie d'une image 1080p | 0,7 ms en USERPTR, 5,9 ms depuis un tampon MMAP (non caché) |
-| Aperçu : rendu demi-résolution | Halide 1,6 ms ; numpy 17 ms |
+| Aperçu : rendu 1080p pleine résolution | 23 ms (tables + dématriçage OpenCV) ; demi-résolution Halide (ancien aperçu) 1,6–3,6 ms |
 | Aperçu : JPEG 960×540 / 1920×1080 | 6 ms / 21–34 ms |
-| Service avec la page ouverte / sans client | 41 % / 0 % d'un cœur (92 % / 92 % avant optimisation) |
+| Service avec la page ouverte / sans client | 75 % / 0 % d'un cœur avec l'aperçu pleine résolution (41 % en demi-résolution) |
 | Présélection Lucky, 25 % gardées | toutes les images analysées : 1080p plein champ 60 i/s (111 % d'un cœur), 480p ROI 640×480 125 i/s (~85 %) |
 | SD (écriture soutenue, SanDisk 117 Go) | ~72 Mo/s pendant un enregistrement SER |
 | SER 640×480 8 bits, 125 i/s, 20 s | 2 499 images, 0 perdue |

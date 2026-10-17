@@ -13,10 +13,11 @@
  *
  *   rawcap -d /dev/video0 -W 1920 -H 1080 -n 20 -k 5 -e 1000 -g 30 -o dark
  *
- * Exposure is -e in sensor lines (29.63 us) or -t in seconds (up to ~115.7 s
+ * Exposure is -e in lines of 29.63 us (the unit of every A7S driver, whatever
+ * the sensor) or -t in seconds (up to ~115.7 s
  * with the imx327_mipi driver), gain (-g) is the IMX327 register value
  * (0.3 dB steps); both are optional and set through V4L2 controls on the
- * sensor subdev (found by name "imx327*", or given with -s): the video node
+ * sensor subdev (the first imx*_mipi one, or given with -s): the video node
  * hands them to the ISP, which ignores them for a RAW sensor.
  *
  * Build on the board:  cc -O2 -Wall -o rawcap rawcap.c
@@ -256,7 +257,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	if (!subdev)
-		subdev = find_subdev("imx327");
+		subdev = find_subdev("imx");	/* imx327_mipi, imx585_mipi... */
 	if (subdev) {
 		printf("sensor subdev %s\n", subdev);
 		sfd = open(subdev, O_RDWR);

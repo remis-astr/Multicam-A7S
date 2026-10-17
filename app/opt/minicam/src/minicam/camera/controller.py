@@ -12,8 +12,8 @@ import numpy as np
 
 from minicam.config import load_config, read_state, write_state
 from minicam.camera.request import FrameRequest
-from minicam.camera.sensors import bits_from_format, get_sensor_profile
-from minicam.camera.v4l2cam import V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera
+from minicam.camera.sensors import SENSOR_PROFILES, bits_from_format, get_sensor_profile
+from minicam.camera.v4l2cam import V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera, find_sensor
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +23,9 @@ log = logging.getLogger(__name__)
 # calculé en logiciel à partir du RAW (_develop).
 
 # Ligne nominale de l'IMX327 (HMAX 4400 à 148,5 MHz) : unité de
-# V4L2_CID_EXPOSURE, en Q4 (16 = une ligne). Voir drivers/imx327.
+# V4L2_CID_EXPOSURE en Q4 (16 = une ligne) pour TOUS les drivers de l'A7S
+# (drivers/imx327, starvis2, imx477), qui la convertissent en lignes de leur
+# capteur.
 _LINE_US = 4400 / 148.5
 
 # Images à attendre après un changement de pose/gain avant qu'une capture
@@ -70,6 +72,11 @@ class CameraController:
         cfg = load_config()
         state = read_state()
         self.sensor: str = cfg["camera"].get("sensor", "imx327")
+        # A7S : le capteur est celui dont le driver est chargé (overlay actif)
+        detected = find_sensor(SENSOR_PROFILES)
+        if detected and detected != self.sensor:
+            log.info("Capteur détecté : %s (config : %s)", detected, self.sensor)
+            self.sensor = detected
         try:
             self.profile = get_sensor_profile(self.sensor)
         except ValueError:
@@ -152,7 +159,8 @@ class CameraController:
         with self._lock:
             mode = self.profile.get_raw_mode(self.raw_mode)
             cam = V4L2Camera(mode.size[0], mode.size[1], bayer=mode.bayer,
-                             sensor_prefix=self.sensor)
+                             sensor_prefix=self.sensor + "_mipi",
+                             bits=bits_from_format(mode.format))
             cam.start()
             self._cam = cam
             try:
@@ -394,10 +402,11 @@ class CameraController:
         return self._develop(self._apply_width_crop(frame.array))
 
     def capture_preview(self) -> Any:
-        """Image couleur en demi-résolution pour l'aperçu (_develop_half) :
-        ~4x moins chère que capture_frame, JPEG compris."""
+        """Image couleur de l'aperçu, en pleine résolution (même rendu que
+        capture_frame) : 1080p ~23 ms de rendu + ~18 ms de JPEG sur l'A7S,
+        contre ~9 ms en demi-résolution (_develop_half, gardé pour mémoire)."""
         frame = self._next_frame()
-        return self._develop_half(self._apply_width_crop(frame.array))
+        return self._develop(self._apply_width_crop(frame.array))
 
     def capture_frame_with_settings(self, gain: float, exposure_ms: float) -> Any:
         """Capture one frame with temporary settings, then restore preview settings."""
