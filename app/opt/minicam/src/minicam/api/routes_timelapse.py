@@ -150,11 +150,13 @@ def _fits_to_jpeg(filepath: Path) -> bytes:
     data_u16 = (np.frombuffer(data_bytes, dtype=">i2").astype(np.int32) + 32768).astype(np.uint16)
     data_u16 = data_u16.reshape(naxis2, naxis1)
     scaled = np.clip(data_u16 >> 4, 0, 255).astype(np.uint8)
+    # Dématriçage d'abord (réduire la mosaïque de Bayer mélangerait les
+    # couleurs), puis RGB -> BGR : imencode attend du BGR.
+    bgr = cv2.cvtColor(scaled, cv2_bayer_code(bayer_pattern))[:, :, ::-1]
     h, w = scaled.shape
     if w > 1280:
-        scaled = cv2.resize(scaled, (1280, int(h * 1280 / w)))
-    rgb = cv2.cvtColor(scaled, cv2_bayer_code(bayer_pattern))
-    ok, buf = cv2.imencode(".jpg", rgb, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        bgr = cv2.resize(bgr, (1280, int(h * 1280 / w)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
     if not ok:
         raise ValueError("JPEG encode failed")
     return buf.tobytes()

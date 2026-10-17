@@ -54,10 +54,11 @@ bout en bout, en 1080p, 540p et 480p.
 | Pose 0,1 ms – 120 s, gain ×1 – ×64 | Oui, pose exacte de 0,1 s à 115 s (mesurée) |
 | Modes 1080p / 540p / 480p | Oui, 60 / 112 / 125 i/s sans image perdue (comme le Pi) |
 | Photo FITS (RAW 12 bits, BAYERPAT, EXPTIME, GAIN, BLKLEVEL) | Oui |
-| Photo PNG, galerie photos | Oui |
+| Photo PNG, galerie photos (PNG, FITS, SER, téléchargement) | Oui |
 | Timelapse (RAW FITS, JPEG, PNG) | Oui (même code que Multicam) |
 | Live Stack, Lucky Stack (flux `/ws/raw`) | Oui |
-| Présélection Lucky Stack sur la carte | Oui, toutes les images analysées à 62 i/s (mesuré à 445 Mb/s) |
+| Présélection Lucky Stack sur la carte | Oui, toutes les images analysées (60 / 112 / 125 i/s) |
+| Enregistrement SER sur la carte (8 ou 16 bits, ROI) | Oui, tampon RAM vidé vers la SD (~72 Mo/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |
 | Heure prise sur le navigateur (pas de NTP sur le point d'accès) | Oui |
 | Point d'accès Wi-Fi `MULTICAM` | Oui, Wi-Fi 6 (HE), 5 GHz, 80 MHz |
@@ -113,12 +114,13 @@ d'accès), pas de mode INDI. Le bouton LED pilote les deux LED de la carte
 IMX327 ──MIPI 2 voies──► VIN A733 (CSI1/MIPI1, ISP en passe-plat)
    ▲  I2C (TWI3)                │  /dev/video0 : V4L2 MPLANE, RG12 sur 16 bits
    │                            ▼
-driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + mmap, sans libcamera)
+driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libcamera)
 (pose, gain sur                 │  fil de capture : copie des images à la demande
 /dev/v4l-subdevN)               ▼
                         camera/controller.py (même interface que la version Picamera2)
                           ├─ capture_raw()        → FITS, /ws/raw (Live/Lucky Stack)
-                          ├─ fonctions de rappel  → présélection Lucky (camera/request.py)
+                          ├─ fonctions de rappel  → présélection Lucky (camera/request.py),
+                          │                         enregistrement SER (api/routes_ser.py)
                           ├─ capture_frame()      → PNG, timelapse : tables + dématriçage OpenCV
                           └─ capture_preview()    → aperçu : demi-résolution en Halide (native/)
                                 │
@@ -127,18 +129,35 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + mmap, sans libcame
 
 - **`v4l2cam.py`** reprend la séquence d'ioctl du programme de test
   d'Allwinner : `S_INPUT` → `S_PARM` (mode vidéo) → `S_FMT` MPLANE Bayer →
-  `REQBUFS`/`QUERYBUF`/`mmap` → `STREAMON` → `DQBUF`/`QBUF`. Il demande une
+  `REQBUFS` → `QBUF` → `STREAMON` → `DQBUF`/`QBUF`. Il demande une
   cadence de 1000 i/s : le driver la ramène au maximum du mode, et la pose
   l'allonge si besoin.
+- **Tampons en USERPTR** (8, mémoire allouée par l'application) : les
+  tampons MMAP du VIN sont non cachés (copie d'une image 1080p en 5,9 ms,
+  lecture non séquentielle bien pire) ; en USERPTR, le VIN écrit par l'IOMMU
+  dans de la mémoire ordinaire et vb2 synchronise le cache : copie en 0,7 ms.
+  Le tampon doit faire la taille du `queue_setup` du VIN (4 177 920 octets en
+  1080p), plus que `sizeimage`. Repli automatique sur MMAP.
 - **Pose et gain** se règlent sur le subdev du capteur (`/dev/v4l-subdevN`),
   pas sur `/dev/video0` : avec l'ISP dans la chaîne, le VIN y renvoie ces
   contrôles vers l'ISP, qui les ignore en RAW. Pose en lignes Q4 (16 = une
   ligne de 29,63 µs), gain linéaire Q4 (16 = ×1). Un changement est pris en
   compte après 2 images (REGHOLD du capteur).
 - **Copie à la demande** : le fil de capture rend au driver, sans les lire,
-  les images que personne n'attend ; il copie une image (4 Mo depuis une
-  mémoire DMA non cachée, ~5 ms) seulement si une capture l'attend ou si une
-  fonction de rappel est inscrite.
+  les images que personne n'attend ; il copie une image (0,7 ms en 1080p)
+  seulement si une capture l'attend ou si une fonction de rappel est inscrite.
+- **OpenCV sur un seul thread** (`cv2.setNumThreads(1)`) : son pool interne
+  découpait chaque petit calcul de la présélection sur les 8 cœurs, dont les
+  threads tournaient ensuite à vide (189 → 85 % d'un cœur à 125 i/s).
+- **Enregistrement SER** (`api/routes_ser.py`) : chaque image est recadrée
+  au ROI, convertie en 8 bits (octet de poids fort) ou 16 bits (12 bits
+  alignés en haut, comme `/ws/raw`), rangée dans un tampon circulaire en RAM
+  (mémoire libre moins 700 Mo, au plus 3 Go), qu'un thread vide vers
+  `/photos` (écriture bufferisée, `fdatasync` et abandon du cache tous les
+  64 Mo). Tampon plein : les images suivantes sont perdues (comptées) jusqu'à
+  ce qu'il se libère, l'enregistrement continue au débit de la SD et les trous
+  se voient dans les horodatages du fichier. Format SER v3 avec horodatages
+  UTC par image.
 - **Rendu couleur** : trois tables de 4096 entrées (R, G, B) font en une
   seule passe noir (240), balance des blancs, luminosité/contraste et gamma
   ~sRGB ; puis dématriçage OpenCV (pleine résolution) ou, pour l'aperçu,
@@ -276,6 +295,11 @@ dépôt Radxa (le 6.6.98-1 de l'image est vide).
 - **Lucky Stack** et **Live Stack** : depuis le menu ; le flux RAW
   (`/ws/raw`) part de la carte. Pour un débit Wi-Fi limité, choisir un ROI
   et la « Présélection » (la carte n'envoie que les images les plus nettes).
+- **Enregistrement SER** : section du même nom dans la page Lucky Stack, au
+  mode et au ROI choisis. Avant de lancer, la page estime ce que la carte peut
+  tenir à la cadence du moment (par exemple 640×480 en 8 bits à 125 i/s :
+  continu ; 1080p en 16 bits à 60 i/s : ~17 s puis ~17 i/s). Fichiers dans la
+  galerie (vignette, téléchargement).
 - Service : `systemctl status minicam-api`, journaux :
   `journalctl -u minicam-api -f`.
 
@@ -292,11 +316,15 @@ Sur la carte, IMX327 en RAW 12 bits :
 | Cadences à 445,5 Mb/s | 30,0 / 56,2 / 62,5 i/s |
 | Poses | exactes de 0,1 s à 115 s |
 | Noir, bruit de lecture (gain 0) | 240,4 ; 0,9 niveau |
-| Capture V4L2 en Python | 20 % d'un cœur à 30 i/s en copiant toutes les images |
+| Capture V4L2 en Python (USERPTR) | 16 % d'un cœur à 60 i/s en 1080p en copiant toutes les images, 0 perte |
+| Copie d'une image 1080p | 0,7 ms en USERPTR, 5,9 ms depuis un tampon MMAP (non caché) |
 | Aperçu : rendu demi-résolution | Halide 1,6 ms ; numpy 17 ms |
 | Aperçu : JPEG 960×540 / 1920×1080 | 6 ms / 21–34 ms |
 | Service avec la page ouverte / sans client | 41 % / 0 % d'un cœur (92 % / 92 % avant optimisation) |
-| Présélection Lucky, ROI 640×480 | 0,7 ms d'analyse par image ; 62,5 i/s analysées, 0 sautée |
+| Présélection Lucky, 25 % gardées | toutes les images analysées : 1080p plein champ 60 i/s (111 % d'un cœur), 480p ROI 640×480 125 i/s (~85 %) |
+| SD (écriture soutenue, SanDisk 117 Go) | ~72 Mo/s pendant un enregistrement SER |
+| SER 640×480 8 bits, 125 i/s, 20 s | 2 499 images, 0 perdue |
+| SER 1080p 16 bits, 60 i/s, 40 s | 60 i/s pendant ~17 s (727 images en RAM), puis ~17 i/s ; 5,8 Go |
 | Point d'accès, téléphone Wi-Fi 6 | HE-MCS 11, jusqu'à 600 Mb/s |
 
 ---

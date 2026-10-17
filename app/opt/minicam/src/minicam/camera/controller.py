@@ -269,6 +269,8 @@ class CameraController:
     def set_mode(self, name: str) -> None:
         """Switch the active raw sensor mode (crop size)."""
         self.profile.get_raw_mode(name)  # raises ValueError if unknown
+        if name == self.raw_mode and self._cam is not None:
+            return  # même mode : ne pas rouvrir la caméra (~180 ms sans image)
         reopen = self._cam is not None
         with self._lock:
             self._stop_locked()
