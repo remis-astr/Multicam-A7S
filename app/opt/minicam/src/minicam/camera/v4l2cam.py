@@ -2,7 +2,12 @@
 
 Même séquence d'ioctl que tools/rawcap/rawcap.c (et csi_test_mplane.c
 d'Allwinner) : S_INPUT -> S_PARM (capturemode VIDEO) -> S_FMT MPLANE Bayer
--> REQBUFS/QUERYBUF/mmap -> QBUF -> STREAMON -> DQBUF/QBUF.
+-> REQBUFS/QBUF -> STREAMON -> DQBUF/QBUF.
+
+Tampons en USERPTR : alloués ici (mémoire ordinaire, donc cachée), le VIN y
+écrit par l'IOMMU et vb2 synchronise le cache au DQBUF. Les tampons MMAP du
+VIN sont non cachés : copier une image 1080p y prend 5,9 ms contre 0,7 ms
+(NOTES.md, 17/10). Repli sur MMAP si le driver refuse USERPTR.
 
 Le VIN livre le RAW 12 bits sur 16 bits, aligné à droite (0..4095). Chaque
 image est copiée dans un tableau numpy et le tampon rendu tout de suite au
@@ -43,6 +48,7 @@ VIDIOC_S_CTRL = 0xC008561C
 
 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE = 9
 V4L2_MEMORY_MMAP = 1
+V4L2_MEMORY_USERPTR = 2
 V4L2_FIELD_NONE = 1
 V4L2_MODE_VIDEO = 0x0002  # include/uapi/media/sunxi_camera_v2.h
 
@@ -61,6 +67,7 @@ _FMT_SIZE = 208
 _PARM_SIZE = 204
 _BUF_SIZE = 88
 _PLANE_SIZE = 64
+_PAGE = 4096
 
 
 def find_subdev(prefix: str) -> str | None:
@@ -95,7 +102,8 @@ class Frame:
 class V4L2Camera:
     def __init__(self, width: int, height: int, bayer: str = "RGGB",
                  device: str = "/dev/video0", subdev: str | None = None,
-                 sensor_prefix: str = "imx327", buffers: int = 4, fps: int = 1000) -> None:
+                 sensor_prefix: str = "imx327", buffers: int = 8, fps: int = 1000,
+                 userptr: bool = True) -> None:
         self.width = width
         self.height = height
         self.bayer = bayer
@@ -106,7 +114,12 @@ class V4L2Camera:
         self.fd = -1
         self.sfd = -1
         self.stride = 0
+        self.userptr = userptr
+        self.memory = V4L2_MEMORY_MMAP
+        # Mémoire des images : mmap du driver (MMAP) ou mmap anonymes, alignés
+        # sur la page, passés au driver par adresse (USERPTR).
         self._maps: list[mmap.mmap] = []
+        self._addrs: list[int] = []
         self._plane_bufs: list[ctypes.Array] = []
         self._streaming = False
 
@@ -142,11 +155,16 @@ class V4L2Camera:
                 raise RuntimeError(f"format négocié {w}x{h}, {num_planes} plan(s) "
                                    f"au lieu de {self.width}x{self.height}")
 
-            req = bytearray(20)
-            struct.pack_into("<III", req, 0, self.nbuffers,
-                             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_MEMORY_MMAP)
-            _ioctl(self.fd, VIDIOC_REQBUFS, req)
-            count = struct.unpack_from("<I", req, 0)[0]
+            count = 0
+            if self.userptr:
+                try:
+                    count = self._reqbufs(self.nbuffers, V4L2_MEMORY_USERPTR)
+                    self.memory = V4L2_MEMORY_USERPTR
+                except OSError:
+                    count = 0
+            if not count:
+                count = self._reqbufs(self.nbuffers, V4L2_MEMORY_MMAP)
+                self.memory = V4L2_MEMORY_MMAP
             if count < 2:
                 raise RuntimeError(f"REQBUFS : {count} tampon(s)")
 
@@ -154,10 +172,20 @@ class V4L2Camera:
                 buf, planes = self._buffer(i)
                 _ioctl(self.fd, VIDIOC_QUERYBUF, buf)
                 length, offset = struct.unpack_from("<II", planes, 4)
-                self._maps.append(mmap.mmap(self.fd, length, mmap.MAP_SHARED,
-                                            mmap.PROT_READ | mmap.PROT_WRITE,
-                                            offset=offset))
-                _ioctl(self.fd, VIDIOC_QBUF, buf)
+                if self.memory == V4L2_MEMORY_USERPTR:
+                    # length = taille exigée par le queue_setup du VIN (en
+                    # 1080p 4 177 920 octets, plus que sizeimage)
+                    length = max(length, sizeimage)
+                    m = mmap.mmap(-1, (length + _PAGE - 1) // _PAGE * _PAGE)
+                    c = ctypes.c_char.from_buffer(m)
+                    self._addrs.append(ctypes.addressof(c))
+                    del c  # sinon m.close() refuse (pointeur exporté)
+                    self._maps.append(m)
+                else:
+                    self._maps.append(mmap.mmap(self.fd, length, mmap.MAP_SHARED,
+                                                mmap.PROT_READ | mmap.PROT_WRITE,
+                                                offset=offset))
+                self._qbuf(i)
 
             _ioctl(self.fd, VIDIOC_STREAMON,
                    ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
@@ -174,31 +202,44 @@ class V4L2Camera:
             except OSError:
                 pass
             self._streaming = False
+        if self.fd >= 0:
+            # REQBUFS 0 : le driver lâche les tampons (et les pages USERPTR)
+            # avant qu'on démappe leur mémoire
+            try:
+                self._reqbufs(0, self.memory)
+            except OSError:
+                pass
         for m in self._maps:
             m.close()
         self._maps.clear()
+        self._addrs.clear()
         self._plane_bufs.clear()
         if self.fd >= 0:
-            # REQBUFS 0 : libère les tampons du driver avant close()
-            req = bytearray(20)
-            struct.pack_into("<III", req, 0, 0,
-                             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_MEMORY_MMAP)
-            try:
-                _ioctl(self.fd, VIDIOC_REQBUFS, req)
-            except OSError:
-                pass
             os.close(self.fd)
             self.fd = -1
         if self.sfd >= 0:
             os.close(self.sfd)
             self.sfd = -1
 
+    def _reqbufs(self, count: int, memory: int) -> int:
+        req = bytearray(20)
+        struct.pack_into("<III", req, 0, count, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, memory)
+        _ioctl(self.fd, VIDIOC_REQBUFS, req)
+        return struct.unpack_from("<I", req, 0)[0]
+
+    def _qbuf(self, index: int) -> None:
+        buf, planes = self._buffer(index)
+        if self.memory == V4L2_MEMORY_USERPTR:
+            struct.pack_into("<IIQ", planes, 0, 0, len(self._maps[index]),  # bytesused, length,
+                             self._addrs[index])                           # m.userptr
+        _ioctl(self.fd, VIDIOC_QBUF, buf)
+
     def _buffer(self, index: int = 0) -> tuple[bytearray, ctypes.Array]:
         """struct v4l2_buffer MPLANE + son unique v4l2_plane (pointeur m.planes)."""
         planes = (ctypes.c_char * _PLANE_SIZE)()
         buf = bytearray(_BUF_SIZE)
         struct.pack_into("<II", buf, 0, index, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
-        struct.pack_into("<I", buf, 60, V4L2_MEMORY_MMAP)        # memory
+        struct.pack_into("<I", buf, 60, self.memory)             # memory
         struct.pack_into("<Q", buf, 64, ctypes.addressof(planes))  # m.planes
         struct.pack_into("<I", buf, 72, 1)                         # length = nb plans
         self._plane_bufs.append(planes)  # garder vivant pendant l'ioctl
@@ -230,7 +271,7 @@ class V4L2Camera:
                                     count=self.height * self.stride // 2)
                 arr = raw.reshape(self.height, self.stride // 2)[:, :self.width].copy()
         finally:
-            _ioctl(self.fd, VIDIOC_QBUF, buf)
+            self._qbuf(index)
         return Frame(arr, sequence, sec + usec / 1e6, exposure_us, gain)
 
     # --- contrôles du capteur ----------------------------------------------
@@ -257,7 +298,8 @@ if __name__ == "__main__":
     try:
         cam.set_ctrl(V4L2_CID_EXPOSURE, int(exp_ms * 1000 * 16 / 29.6296))
         cam.set_ctrl(V4L2_CID_GAIN, int(round(gain * 16)))
-        print(f"subdev {cam.subdev}, stride {cam.stride}")
+        print(f"subdev {cam.subdev}, stride {cam.stride}, "
+              f"{'USERPTR' if cam.memory == V4L2_MEMORY_USERPTR else 'MMAP'}, {len(cam._maps)} tampons")
         t0 = time.monotonic()
         cpu0 = time.process_time()
         last = None

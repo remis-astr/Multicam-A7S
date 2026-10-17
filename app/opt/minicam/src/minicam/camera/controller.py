@@ -112,6 +112,9 @@ class CameraController:
         # add_frame_callback.
         self._frame_callbacks: list = []
         self._luts: tuple | None = None
+        # Intervalle mesuré entre images (s), moyenne glissante : la cadence
+        # réelle, pose comprise (estimation des durées d'enregistrement SER).
+        self.frame_interval: float | None = None
 
     # --- modes ---------------------------------------------------------------
     def _raw_stream(self) -> tuple[tuple[int, int], str]:
@@ -170,6 +173,7 @@ class CameraController:
 
     def _stop_locked(self) -> None:
         self._running = False
+        self.frame_interval = None
         if self._thread:
             self._thread.join(timeout=5.0)
             self._thread = None
@@ -191,6 +195,11 @@ class CameraController:
                 continue
             if frame is None:
                 continue
+            prev = self._frame
+            if prev is not None and frame.sequence > prev.sequence:
+                dt = (frame.timestamp - prev.timestamp) / (frame.sequence - prev.sequence)
+                fi = self.frame_interval
+                self.frame_interval = dt if fi is None or abs(dt / fi - 1) > 0.5 else 0.9 * fi + 0.1 * dt
             with self._cond:
                 if frame.sequence >= self._settle_seq:
                     exp_us, gain = self._sensor_exp_us, self._sensor_gain
@@ -509,6 +518,7 @@ class CameraController:
                 for m in self.profile.raw_modes
             ],
             "raw_size": list(self.raw_size),
+            "fps": round(1 / self.frame_interval, 2) if self.frame_interval else None,
             "wb_red": self.wb_red,
             "wb_blue": self.wb_blue,
             "wb_auto": self.wb_auto,

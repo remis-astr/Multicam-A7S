@@ -4,9 +4,17 @@ import logging
 import ssl
 from pathlib import Path
 
+import cv2
 import uvicorn
 from minicam.api.app import create_app
 from minicam.config import load_config
+
+# OpenCV seul dans chaque thread : son pool interne découpait chaque petit
+# calcul (pyrDown, Laplacian de la présélection) sur les 8 cœurs, dont les
+# threads tournaient ensuite à vide. Mesuré sur l'A7S, Lucky Stack 480p à
+# 125 i/s : 189 → 83 % d'un cœur, même cadence. Le parallélisme utile vient
+# des threads de l'application (présélection) et de Halide (aperçu).
+cv2.setNumThreads(1)
 
 logging.basicConfig(
     level=logging.INFO,
