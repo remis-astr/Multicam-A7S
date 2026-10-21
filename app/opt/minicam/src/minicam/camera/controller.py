@@ -132,10 +132,17 @@ class CameraController:
 
     # --- modes ---------------------------------------------------------------
     def _mode_info(self, mode: RawMode) -> RawMode:
-        """Le mode "zone" prend la taille choisie (zone_size)."""
-        if mode.name == "zone" and self.profile.zone:
+        """Le mode "zone" prend la taille choisie (zone_size) ; sans fenêtre
+        horizontale sur le capteur (hw_x faux), la largeur est un recadrage
+        logiciel de la lecture pleine largeur."""
+        zone = self.profile.zone
+        if mode.name != "zone" or zone is None:
+            return mode
+        if zone.hw_x:
             return replace(mode, size=self.zone_size, analog=self.zone_size)
-        return mode
+        w, h = self.zone_size
+        return replace(mode, size=(zone.array[0], h), analog=(w, h),
+                       crop_width=w if w < zone.array[0] else None)
 
     @property
     def current_mode(self) -> RawMode:
@@ -161,14 +168,26 @@ class CameraController:
     def bayer_pattern(self) -> str:
         return self.current_mode.bayer
 
+    def width_crop_x0(self) -> int:
+        """Première colonne du recadrage logiciel en largeur (crop_width)
+        dans l'image capturée : centré, décalé de crop_offset[0] pour les
+        capteurs sans fenêtre horizontale (zone.hw_x faux) ; pair (phase
+        Bayer)."""
+        mode = self.current_mode
+        if mode.crop_width is None:
+            return 0
+        x0 = (mode.size[0] - mode.crop_width) // 2
+        if self.profile.zone and not self.profile.zone.hw_x:
+            x0 += self.crop_offset[0]
+        return max(0, min(mode.size[0] - mode.crop_width, x0)) & ~1
+
     def _apply_width_crop(self, raw_arr: np.ndarray) -> np.ndarray:
-        """Center-crop a captured RAW array's width to the mode's crop_width,
-        if set (see RawMode.crop_width). Here RAW is plain uint16 pixels, so
-        only the Bayer phase constrains the offset (even)."""
+        """Recadre la largeur à crop_width (RawMode.crop_width), à partir
+        de width_crop_x0."""
         mode = self.current_mode
         if mode.crop_width is None:
             return raw_arr
-        x0 = (mode.size[0] - mode.crop_width) // 2 & ~1
+        x0 = self.width_crop_x0()
         return raw_arr[:, x0:x0 + mode.crop_width]
 
     # --- ouverture / fermeture -----------------------------------------------
@@ -184,10 +203,12 @@ class CameraController:
                 # au démarrage du flux
                 if mode.name == "zone":
                     for cid, v in zip(zone.ctrl_roi, mode.size):
-                        set_subdev_ctrl(cam.subdev, cid, v)
+                        if cid is not None:
+                            set_subdev_ctrl(cam.subdev, cid, v)
                 self.crop_offset = self._clamp_crop(mode, *self.crop_offset)
                 for cid, v in zip(zone.ctrl_crop, self.crop_offset):
-                    set_subdev_ctrl(cam.subdev, cid, v)
+                    if cid is not None:
+                        set_subdev_ctrl(cam.subdev, cid, v)
             cam.start()
             self._cam = cam
             try:
@@ -317,21 +338,23 @@ class CameraController:
 
     # --- fenêtre du capteur (profile.zone) -----------------------------------
     def _clamp_crop(self, mode: RawMode, x: int, y: int) -> tuple[int, int]:
-        """Décalage borné au capteur et ramené vers 0 sur un pas de 4, comme
-        le driver : la valeur gardée est la position réelle."""
+        """Décalage borné au capteur et ramené vers 0 sur le pas du driver
+        (zone.crop_step) : la valeur gardée est la position réelle."""
         zone = self.profile.zone
         if zone is None or mode.analog is None:
             return (0, 0)
+        st = zone.crop_step
         out = []
         for v, a, s in zip((x, y), zone.array, mode.analog):
             m = (a - s) // 2
             v = max(-m, min(m, int(v)))
-            out.append(v // 4 * 4 if v >= 0 else -((-v) // 4 * 4))
+            out.append(v // st * st if v >= 0 else -((-v) // st * st))
         return out[0], out[1]
 
     def set_crop(self, x: int, y: int) -> tuple[int, int]:
         """Déplace la fenêtre du mode courant pendant le flux (pas de
-        réouverture) ; effet sur le capteur 2 images plus tard."""
+        réouverture) : position prise par le capteur 2 images plus tard (IMX327 :
+        la 2e est une transition surexposée), écartées des captures."""
         zone = self.profile.zone
         if zone is None:
             raise ValueError(f"{self.sensor} : fenêtre du capteur non déplaçable")
@@ -339,7 +362,11 @@ class CameraController:
             self.crop_offset = self._clamp_crop(self.current_mode, x, y)
             if self._cam is not None:
                 for cid, v in zip(zone.ctrl_crop, self.crop_offset):
-                    self._cam.set_ctrl(cid, v)
+                    if cid is not None:
+                        self._cam.set_ctrl(cid, v)
+                with self._cond:
+                    last = self._frame.sequence if self._frame else -1
+                    self._settle_seq = max(self._settle_seq, last + 2 + _SETTLE_FRAMES)
         self._persist()
         log.info("Fenêtre du capteur décalée de %s", self.crop_offset)
         return self.crop_offset
@@ -355,10 +382,13 @@ class CameraController:
             v = lo + round((max(lo, min(hi, int(v))) - lo) / st) * st
             size.append(min(v, hi - (hi - lo) % st))
         # le VIN prend le premier mode de cette taille : éviter celles des
-        # modes fixes (binnés surtout, champ double)
+        # modes fixes (binnés surtout, champ double) ; sans fenêtre
+        # horizontale, la taille lue est la pleine largeur × hauteur
         fixed = {m.size for m in self.profile.raw_modes if m.name != "zone"}
-        if tuple(size) in fixed:
-            size[0] += -zone.roi_step[0] if size[0] - zone.roi_step[0] >= zone.roi_min[0] else zone.roi_step[0]
+        i = 0 if zone.hw_x else 1
+        hw = tuple(size) if zone.hw_x else (zone.array[0], size[1])
+        if hw in fixed:
+            size[i] += -zone.roi_step[i] if size[i] - zone.roi_step[i] >= zone.roi_min[i] else zone.roi_step[i]
         reopen = self._cam is not None
         with self._lock:
             self._stop_locked()
@@ -370,6 +400,19 @@ class CameraController:
         self._persist()
         log.info("Fenêtre libre %dx%d, décalage %s", size[0], size[1], self.crop_offset)
 
+    def _zone_line_min(self) -> int:
+        """Longueur de ligne minimale du lien en cours (IMX327 : HMAX 2200 à
+        891 Mb/s, 4400 sinon — paramètre mipi_891 du driver)."""
+        zone = self.profile.zone
+        if zone.line_min_slow is not None:
+            try:
+                p = Path(f"/sys/module/{self.sensor}_mipi/parameters/mipi_891")
+                if p.read_text().strip() in ("N", "0"):
+                    return zone.line_min_slow
+            except OSError:
+                pass
+        return zone.line_min
+
     def zone_status(self) -> dict[str, Any] | None:
         zone = self.profile.zone
         if zone is None:
@@ -379,11 +422,13 @@ class CameraController:
             "array": list(zone.array), "roi_min": list(zone.roi_min), "roi_max": list(zone.roi_max),
             "roi_step": list(zone.roi_step),
             "timing": {"clock_hz": zone.clock_hz, "line_clk_per_bit": zone.line_clk_per_bit,
-                       "line_extra": zone.line_extra, "line_min": zone.line_min,
+                       "line_extra": zone.line_extra, "line_min": self._zone_line_min(),
                        "vblank": zone.vblank, "bits": zone.bits},
             "crop_offset": list(self.crop_offset),
             "crop_range": [(a - s) // 2 for a, s in zip(zone.array, mode.analog)] if mode.analog else [0, 0],
-            "mode": mode.name, "size": list(mode.size), "analog": list(mode.analog) if mode.analog else None,
+            # taille livrée (après recadrage logiciel en largeur) : celle de l'aperçu
+            "mode": mode.name, "size": list(mode.delivered_size),
+            "analog": list(mode.analog) if mode.analog else None,
             "binned": mode.binned,
             # plein champ le plus léger (binné de préférence) pour choisir une zone
             "full_mode": min((m for m in self.profile.raw_modes if m.analog == zone.array),

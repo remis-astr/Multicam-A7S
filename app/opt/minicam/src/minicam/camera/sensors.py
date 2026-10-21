@@ -62,22 +62,31 @@ class SensorZone:
     right/down) from the mode's centred position, applied live; the zone size
     is set while the stream is off. Timing: LINE_LENGTH = max(width x bits x
     line_clk_per_bit + line_extra, line_min), FRAME_LENGTH = height + vblank,
-    measured equal to the real frame rates within 0.1 %."""
+    measured equal to the real frame rates within 0.1 %.
+
+    hw_x False (IMX327/IMX462): only the rows are placed on the sensor; the
+    width and the horizontal offset are a software crop of the full-width
+    readout (a line lasts HMAX whatever its width). A None control id = no
+    such control. line_min_slow: line length when the driver's mipi_891
+    parameter is off (half-rate link)."""
     array: tuple[int, int]
     roi_min: tuple[int, int]
     roi_max: tuple[int, int]
     roi_step: tuple[int, int]
-    ctrl_crop: tuple[int, int]      # Crop X/Y Offset
-    ctrl_roi: tuple[int, int]       # ROI Width/Height
+    ctrl_crop: tuple[int | None, int | None]    # Crop X/Y Offset
+    ctrl_roi: tuple[int | None, int | None]     # ROI Width/Height
     clock_hz: float
     line_clk_per_bit: float
     line_extra: int
     line_min: int
     vblank: int
     bits: int = 12
+    hw_x: bool = True
+    crop_step: int = 4              # offset step (Bayer phase kept)
+    line_min_slow: int | None = None
 
-    def fps(self, width: int, height: int) -> float:
-        line = max(width * self.bits * self.line_clk_per_bit + self.line_extra, self.line_min)
+    def fps(self, width: int, height: int, line_min: int | None = None) -> float:
+        line = max(width * self.bits * self.line_clk_per_bit + self.line_extra, line_min or self.line_min)
         return self.clock_hz / (line * (height + self.vblank))
 
 
@@ -147,22 +156,33 @@ class SensorProfile:
 # Cubie A7S: imx327_mipi driver (drivers/imx327 of the A7S repo), 2 lanes at
 # 891 Mbit/s, HMAX 2200 like the Pi (mipi_891=1, system/imx327-mipi.conf):
 # 1080p 60, 540p 112.5, 480p 125 fps (measured, no lost frame); without
-# that option the driver stays at 445.5 Mbit/s, half those rates. Their rows are the
-# top band of the sensor, not centered (same as the Pi driver, which sets no
-# vertical offset either). RAW is delivered unpacked (uint16) by the VIN —
-# the "_CSI2P" format names are kept only for their bit depth.
+# that option the driver stays at 445.5 Mbit/s, half those rates. Since
+# 2026-10-21 the bands are centred on the sensor and their rows can be moved
+# while streaming (driver window cropping mode, WINPV), the width crop and
+# its offset staying in software; "zone" is a free-height band (SensorZone,
+# hw_x False). RAW is delivered unpacked (uint16) by the VIN — the "_CSI2P"
+# format names are kept only for their bit depth. `analog` = delivered size
+# here (no binning, rows and columns placed 1:1).
 IMX327 = SensorProfile(
     name="imx327",
     raw_modes=[
-        RawMode("1080p", (1920, 1080), "SRGGB12_CSI2P", binned=False),
-        RawMode("540p",  (1920, 540),  "SRGGB12_CSI2P", binned=False, crop_width=960),
-        RawMode("480p",  (1920, 480),  "SRGGB12_CSI2P", binned=False, crop_width=640),
+        RawMode("1080p", (1920, 1080), "SRGGB12_CSI2P", binned=False, analog=(1920, 1080)),
+        RawMode("540p",  (1920, 540),  "SRGGB12_CSI2P", binned=False, crop_width=960, analog=(960, 540)),
+        RawMode("480p",  (1920, 480),  "SRGGB12_CSI2P", binned=False, crop_width=640, analog=(640, 480)),
+        # free-height band, its size set by CameraController (zone_size)
+        RawMode("zone",  (1920, 300),  "SRGGB12_CSI2P", binned=False, analog=(1920, 300)),
     ],
     raw_size=(1920, 1080),
     raw_format="SRGGB12_CSI2P",
     gain_max=64.0,
     dtoverlay="imx290,clock-frequency=74250000",
     black_level=3840,
+    zone=SensorZone(
+        array=(1920, 1080), roi_min=(64, 64), roi_max=(1920, 1080), roi_step=(16, 4),
+        ctrl_crop=(None, 0x0098290B), ctrl_roi=(None, 0x0098290D),
+        clock_hz=148.5e6, line_clk_per_bit=0.0, line_extra=0, line_min=2200, vblank=60,
+        hw_x=False, crop_step=2, line_min_slow=4400,
+    ),
 )
 
 # Same 1920x1080 2.9µm-pixel family as the IMX327, driven by the very same
@@ -180,6 +200,7 @@ IMX462 = SensorProfile(
     gain_max=64.0,
     dtoverlay="imx462,clock-frequency=74250000",
     black_level=3840,
+    zone=IMX327.zone,
 )
 
 # Cubie A7S: driver imx477_mipi (drivers/imx477 of the A7S repo, the Pi

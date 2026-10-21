@@ -68,7 +68,7 @@ def _geometry(camera, bits: int, roi: tuple[int, int] | None) -> dict[str, Any]:
     mode = camera.current_mode
     dw, dh = mode.delivered_size
     x0, y0, w, h = _center_box(dw, dh, roi)
-    x0 += ((mode.size[0] - dw) // 2) & ~1    # modes à crop_width : RAW non recadré
+    x0 += camera.width_crop_x0()    # modes à crop_width : RAW non recadré
     itemsize = 1 if bits == 8 else 2
     return {"mode": mode, "box": (x0, y0, w, h), "w": w, "h": h,
             "frame_bytes": w * h * itemsize, "dtype": np.uint8 if bits == 8 else np.uint16}

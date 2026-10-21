@@ -75,6 +75,7 @@ détection des traînées et débruitage temporel par réseaux appris, sur le NP
 | Choix du capteur (page Système) | Oui : change l'overlay actif, puis arrêt et cycle d'alimentation |
 | Wi-Fi client, mode INDI | Masqués : propres au Pi |
 | IMX477 (caméra HQ) | Oui : 13 modes aux cadences calculées, 12 Mpx en RAW ; **zone capteur** : fenêtre déplacée sur le capteur pendant le flux (clic sur l'aperçu), zone libre 256×128…4048×3040 (804 i/s en 256×128, 227 i/s en 832×576) |
+| Zone capteur IMX327/IMX462 | Oui : bandes 540/480 centrées et déplaçables pendant le flux (lignes sur le capteur, largeur en logiciel), hauteur libre 64…1080 (544 i/s en 1920×64) |
 | IMX462, IMX585, IMX678, IMX662 | Drivers et overlays prêts (modes de recadrage de Multicam), non essayés |
 
 ---

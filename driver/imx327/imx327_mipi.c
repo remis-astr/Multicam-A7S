@@ -88,6 +88,10 @@ MODULE_LICENSE("GPL");
 #define IMX327_SW_RESET		0x3003
 #define IMX327_CTRL_07		0x3007	/* WINMODE[6:4], HREV[1], VREV[0] */
 #define IMX327_WINMODE_1080P	(0 << 4)
+#define IMX327_WINMODE_CROP	(4 << 4)
+#define IMX327_WINPV		0x303c	/* 16 bits LE: first row of the window */
+#define IMX327_WINWV		0x303e	/* 16 bits LE: rows of the window */
+#define IMX327_Y_OUT_SIZE	0x3418	/* 16 bits LE */
 #define IMX327_FR_FDG_SEL	0x3009	/* FRSEL[1:0], FDG_SEL (HCG)[4] */
 #define IMX327_FRSEL_30FPS	0x02
 #define IMX327_FRSEL_60FPS	0x01
@@ -130,6 +134,27 @@ MODULE_LICENSE("GPL");
 /* Longest pose in nominal (HMAX 4400) lines: 262141 * 65535 / 4400. */
 #define IMX327_EXP_LINES_MAX	3904411
 #define IMX327_PIXEL_RATE	148500000
+
+/*
+ * Movable band (2026-10-21): in window cropping mode (WINMODE 4) WINPV moves
+ * the rows read, counted like the rows of the 1080p image (measured: WINPV
+ * 270 + Y_OUT_SIZE 540 = rows 270-809 of the 1080p frame), and it is taken
+ * while streaming. WINWV = output height + 13 (value that worked). Same ids
+ * as the IMX477 driver of the A7S and Rpicamera3's IMX585: "Crop Y Offset"
+ * (rows from the centred position, positive = down, steps of 2 for the
+ * Bayer phase) and "ROI Height" (free-height band, last mode, set while not
+ * streaming; VMAX = height + 60 as Minicam's vmax_min, hence the rate).
+ * Horizontal crops stay in software: a line lasts HMAX whatever its width.
+ */
+#define V4L2_CID_IMX327_BASE		(V4L2_CID_USER_BASE + 0x2000)
+#define V4L2_CID_IMX327_CROP_Y		(V4L2_CID_IMX327_BASE + 11)
+#define V4L2_CID_IMX327_ROI_HEIGHT	(V4L2_CID_IMX327_BASE + 13)
+#define IMX327_ROWS		1080	/* rows WINPV can reach (1080p image) */
+#define IMX327_WINWV_MARGIN	13
+#define IMX327_VBLANK_BAND	60
+#define IMX327_ROI_MIN_H	64
+#define IMX327_ROI_STEP_H	4
+#define IMX327_ROI_DEF_H	300
 
 /* ------------------------------------------------------------------------
  * Module parameters
@@ -260,10 +285,11 @@ static struct regval_list sensor_inck_74m25_regs[] = {
 };
 
 /*
- * Per-mode output size. All modes keep the WINMODE_1080P analog window and
- * its optical-black rows; the 540/480 modes only reduce Y_OUT_SIZE (and
- * VMAX), exactly like Minicam's "planetary" crop modes — width is cropped in
- * software by the application (hardware WINMODE_CROP is a no-op on this chip).
+ * Per-mode output size. The 540/480 modes (and the free-height band) reduce
+ * Y_OUT_SIZE and VMAX like Minicam's "planetary" crop modes, and are read in
+ * window cropping mode so the band can be placed (imx327_write_window; the
+ * Minicam comment calling WINMODE_CROP a no-op was wrong for WINPV) — width
+ * is cropped in software by the application.
  */
 static struct regval_list sensor_1080p_regs[] = {
 	{0x303a, 12},			/* WINWV_OB */
@@ -802,8 +828,31 @@ static struct sensor_win_size sensor_win_sizes[] = {
 		.top_clk = 300000000,
 		.isp_clk = 297000000,
 	},
+	/* 1920 x free height ("ROI Height"), last: Y_OUT_SIZE written at stream on */
+	{
+		.width = 1920,
+		.height = IMX327_ROI_DEF_H,
+		.hoffset = 0,
+		.voffset = 0,
+		.hts = IMX327_HMAX_1080P_2LANE,
+		.vts = IMX327_ROI_DEF_H + IMX327_VBLANK_BAND,
+		.pclk = IMX327_PIXEL_RATE,
+		.mipi_bps = 446 * 1000 * 1000,
+		.fps_fixed = IMX327_PIXEL_RATE / (IMX327_HMAX_1080P_2LANE * (IMX327_ROI_DEF_H + IMX327_VBLANK_BAND)),
+		.bin_factor = 1,
+		.intg_min = 1 << 4,
+		.intg_max = IMX327_EXP_LINES_MAX << 4,
+		.gain_min = 1 << 4,
+		.gain_max = IMX327_GAIN_Q4_MAX,
+		.regs = sensor_h540_regs,
+		.regs_size = ARRAY_SIZE(sensor_h540_regs),
+		.set_size = NULL,
+		.top_clk = 300000000,
+		.isp_clk = 297000000,
+	},
 };
 #define N_WIN_SIZES (ARRAY_SIZE(sensor_win_sizes))
+#define IMX327_ROI_WIN (&sensor_win_sizes[N_WIN_SIZES - 1])
 
 /*
  * mipi_891: 891 Mbit/s per lane and HMAX 2200 (the Pi's timing), doubling
@@ -813,6 +862,34 @@ static struct sensor_win_size sensor_win_sizes[] = {
  * S_PARM see the new timing at the next stream on; no module reload needed.
  */
 static bool imx327_streaming;
+static int imx327_crop_y;	/* rows from the centred band position */
+
+/*
+ * Bands (height < 1080): window cropping mode, rows placed by WINPV. While
+ * streaming only WINPV may be rewritten: rewriting WINMODE/WINWV there too
+ * left the electronic shutter on the previous window from the second move on
+ * (rows outside it never reset, overexposed bands; measured 2026-10-21).
+ */
+static int imx327_write_window(struct v4l2_subdev *sd, const struct sensor_win_size *w,
+			       bool live)
+{
+	int pv = ((int)IMX327_ROWS - (int)w->height) / 2 + imx327_crop_y;
+	int ret;
+
+	if (w->height >= IMX327_ROWS)
+		return 0;
+	pv = clamp_t(int, pv, 0, IMX327_ROWS - w->height) & ~1;
+	ret = sensor_write(sd, IMX327_REGHOLD, 0x01);
+	if (!live) {
+		ret |= sensor_write(sd, IMX327_CTRL_07, IMX327_WINMODE_CROP);
+		ret |= sensor_write(sd, IMX327_WINWV, (w->height + IMX327_WINWV_MARGIN) & 0xff);
+		ret |= sensor_write(sd, IMX327_WINWV + 1, (w->height + IMX327_WINWV_MARGIN) >> 8);
+	}
+	ret |= sensor_write(sd, IMX327_WINPV, pv & 0xff);
+	ret |= sensor_write(sd, IMX327_WINPV + 1, pv >> 8);
+	ret |= sensor_write(sd, IMX327_REGHOLD, 0x00);
+	return ret ? -EIO : 0;
+}
 
 static void imx327_apply_link_rate(void)
 {
@@ -827,6 +904,16 @@ static void imx327_apply_link_rate(void)
 		w->fps_fixed = w->pclk / (hts * w->vts);
 	}
 	imx327_hmax = hts;
+}
+
+/* Free-height band (already on the control step), while not streaming */
+static void imx327_set_roi_height(unsigned int h)
+{
+	struct sensor_win_size *w = IMX327_ROI_WIN;
+
+	w->height = h;
+	w->vts = h + IMX327_VBLANK_BAND;
+	w->fps_fixed = w->pclk / (w->hts * w->vts);
 }
 
 static int mipi_891_set(const char *val, const struct kernel_param *kp)
@@ -905,6 +992,9 @@ static int sensor_reg_init(struct sensor_info *info)
 		wsize->set_size(sd);
 
 	sensor_write(sd, IMX327_CTRL_07, IMX327_WINMODE_1080P);
+	sensor_write(sd, IMX327_Y_OUT_SIZE, wsize->height & 0xff);
+	sensor_write(sd, IMX327_Y_OUT_SIZE + 1, wsize->height >> 8);
+	imx327_write_window(sd, wsize, false);
 	sensor_write(sd, IMX327_FR_FDG_SEL,
 		     (mipi_891 ? IMX327_FRSEL_60FPS : IMX327_FRSEL_30FPS) |
 		     (hcg_mode ? IMX327_FDG_HCG : 0));
@@ -935,9 +1025,9 @@ static int sensor_reg_init(struct sensor_info *info)
 	msleep(30);
 	sensor_write(sd, IMX327_XMSTA, 0x00);
 
-	sensor_print("s_fmt set width = %d, height = %d, hmax = %u, vts = %u, inck = %u, mipi %s Mbit/s\n",
+	sensor_print("s_fmt set width = %d, height = %d, hmax = %u, vts = %u, inck = %u, mipi %s Mbit/s, crop y %d\n",
 		     wsize->width, wsize->height, imx327_hmax, imx327_vts, inck,
-		     mipi_891 ? "891" : "445.5");
+		     mipi_891 ? "891" : "445.5", imx327_crop_y);
 
 	return 0;
 }
@@ -1008,6 +1098,16 @@ static int sensor_s_ctrl(struct v4l2_ctrl *ctrl)
 		return sensor_s_exp(sd, ctrl->val);
 	case V4L2_CID_ANALOGUE_GAIN:
 		return sensor_s_analogue_gain(sd, ctrl->val);
+	case V4L2_CID_IMX327_CROP_Y:
+		imx327_crop_y = ctrl->val;
+		if (imx327_streaming && info->current_wins)
+			return imx327_write_window(sd, info->current_wins, true);
+		return 0;
+	case V4L2_CID_IMX327_ROI_HEIGHT:
+		if (imx327_streaming)
+			return -EBUSY;
+		imx327_set_roi_height(ctrl->val);
+		return 0;
 	}
 	return -EINVAL;
 }
@@ -1015,6 +1115,20 @@ static int sensor_s_ctrl(struct v4l2_ctrl *ctrl)
 static const struct v4l2_ctrl_ops sensor_ctrl_ops = {
 	.g_volatile_ctrl = sensor_g_ctrl,
 	.s_ctrl = sensor_s_ctrl,
+};
+
+static const struct v4l2_ctrl_config imx327_ctrl_cfgs[] = {
+	{
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_IMX327_CROP_Y,
+		.name = "Crop Y Offset", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = -IMX327_ROWS, .max = IMX327_ROWS, .step = 1, .def = 0,
+		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_IMX327_ROI_HEIGHT,
+		.name = "ROI Height", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = IMX327_ROI_MIN_H, .max = IMX327_ROWS,
+		.step = IMX327_ROI_STEP_H, .def = IMX327_ROI_DEF_H,
+	},
 };
 
 static const struct v4l2_subdev_core_ops sensor_core_ops = {
@@ -1057,9 +1171,9 @@ static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_o
 	struct sensor_info *info = to_state(sd);
 	struct v4l2_ctrl_handler *handler = &info->handler;
 	struct v4l2_ctrl *ctrl;
-	int ret = 0;
+	int ret = 0, i;
 
-	v4l2_ctrl_handler_init(handler, 3);
+	v4l2_ctrl_handler_init(handler, 3 + ARRAY_SIZE(imx327_ctrl_cfgs));
 
 	/*
 	 * VOLATILE alone makes the control core skip s_ctrl (a volatile value
@@ -1080,6 +1194,8 @@ static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_o
 				 IMX327_GAIN_REG_MAX, 1, 0);
 	if (ctrl != NULL)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	for (i = 0; i < ARRAY_SIZE(imx327_ctrl_cfgs); i++)
+		v4l2_ctrl_new_custom(handler, &imx327_ctrl_cfgs[i], NULL);
 
 	if (handler->error) {
 		ret = handler->error;

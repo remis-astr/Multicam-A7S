@@ -264,7 +264,7 @@ class PreselectStream:
                 # Modes à crop_width (IMX327 540p/480p) : le RAW n'est pas encore
                 # recadré ici (_apply_width_crop) — décaler la boîte d'autant.
                 box = list(_center_box(mode.delivered_size[0], raw.shape[0], self.roi))
-                box[0] += (mode.size[0] - mode.delivered_size[0]) // 2
+                box[0] += cam.width_crop_x0()
                 box = tuple(box)
                 score = _sharpness(_green_msb8(raw, bits, box, cam.bayer_pattern))
                 if not self.presel.accepts(score):
