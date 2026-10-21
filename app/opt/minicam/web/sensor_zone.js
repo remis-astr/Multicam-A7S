@@ -1,17 +1,20 @@
-// Fenêtre lue par le capteur (A7S, driver imx477_mipi) : à la différence du
-// menu « ROI » (recadrage logiciel centré, le capteur lit tout le mode), la
-// fenêtre se place sur le capteur lui-même.
-//  - clic sur l'aperçu : la fenêtre du mode courant est recentrée sur ce
-//    point, pendant le flux (pas de réouverture, effet en 2 images) ;
-//    flèches du clavier : pas de 16 px natifs (Maj : 128) ;
-//  - rectangle tracé : fenêtre libre de cette taille (mode « zone »), d'où
-//    la cadence (moins de lignes et de pixels par ligne) ; caméra rouverte ;
-//  - « Plein champ » : mode binné le plus léger lisant tout le capteur, pour
-//    choisir une zone ; « Recentrer » : fenêtre au centre.
-// Image : instantanés /api/sensor_zone/snapshot.jpg (l'aperçu MJPEG est en
-// pause tant qu'un direct Lucky/Live lit /ws/raw).
-// Adapté de mc_sensor_zone.js de Rpicamera3 (IMX585). Rien n'apparaît si le
-// driver n'a pas de fenêtre déplaçable (/api/sensor_zone renvoie null).
+// Fenêtre lue par le capteur (A7S, driver imx477_mipi), tracée directement
+// sur l'aperçu de la page, comme l'onglet Capture de Rpicamera3. À la
+// différence du menu « ROI » (recadrage logiciel centré, le capteur lit tout
+// le mode), la fenêtre se place sur le capteur lui-même.
+// Bouton « ✛ Tracer » (ou touche Échap pour en sortir), puis sur l'aperçu :
+//  - clic : la fenêtre du mode courant est recentrée sur ce point, pendant
+//    le flux (pas de réouverture, effet en 2 images) ; flèches du clavier :
+//    pas de 16 px natifs (Maj : 128) ;
+//  - rectangle : fenêtre libre de cette taille (mode « zone »), d'où la
+//    cadence (moins de lignes et de pixels par ligne) ; caméra rouverte,
+//    page rechargée.
+// « Recentrer » : fenêtre au centre ; « Plein champ » : mode binné le plus
+// léger lisant tout le capteur, pour choisir une zone.
+// Aperçu utilisé : #preview-canvas (page principale : le mode entier, réduit)
+// ou #live-canvas (direct Lucky/Live avant lancement : le ROI logiciel centré
+// dans le mode). Rien n'apparaît si le driver n'a pas de fenêtre déplaçable
+// (/api/sensor_zone renvoie null).
 (() => {
   const post = (path, body) => fetch(path, {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -27,63 +30,63 @@
     const line = Math.max(rw * t.bits * t.line_clk_per_bit + t.line_extra, t.line_min);
     return { w: rw, h: rh, fps: t.clock_hz / (line * (rh + t.vblank)) };
   }
-  const offText = (z) => (z.crop_offset[0] || z.crop_offset[1] ? ` · décalage ${z.crop_offset[0]}, ${z.crop_offset[1]}` : ' · centré');
+  const offText = (z) => (z.crop_offset[0] || z.crop_offset[1] ? ` · décalage ${z.crop_offset[0]}, ${z.crop_offset[1]}` : ' · centrée');
   const zoneText = (z) => `${z.mode} ${z.size[0]}×${z.size[1]}${z.binned ? ' (binning)' : ''}${offText(z)}`;
 
-  // Rectangle où l'image est dessinée dans l'<img> ; dimensions de la
-  // dernière image chargée (naturalWidth vaut 0 pendant le rechargement)
-  function imageBox(img, wrap) {
-    const r = img.getBoundingClientRect(), w = wrap.getBoundingClientRect();
-    const nw = img.dataset.nw | 0, nh = img.dataset.nh | 0;
-    if (!nw || !nh) return null;
-    const k = Math.min(r.width / nw, r.height / nh);
-    return { x: r.left - w.left + (r.width - nw * k) / 2, y: r.top - w.top + (r.height - nh * k) / 2, k, nw, nh };
+  // Partie du mode (pixels de sortie) montrée par l'aperçu visible, et son
+  // rectangle à l'écran ; null si l'aperçu ne montre pas l'image du capteur.
+  function view(z) {
+    const main = document.getElementById('preview-canvas');
+    const live = document.getElementById('live-canvas');
+    let el = null, box = [0, 0, z.size[0], z.size[1]];
+    if (main && main.offsetParent) el = main;
+    else if (live && !live.hidden && live.offsetParent) {
+      el = live;
+      const v = document.getElementById('roi-select')?.value;
+      if (v && v !== 'full') {
+        const [rw, rh] = v.split('x').map(Number);
+        const w = Math.min(rw, z.size[0]), h = Math.min(rh, z.size[1]);
+        box = [((z.size[0] - w) / 2) & ~1, ((z.size[1] - h) / 2) & ~1, w, h];
+      }
+    }
+    if (!el || !el.width) return null;
+    return { el, rect: el.getBoundingClientRect(), box };
   }
 
-  function openDialog(z, onChange) {
-    const ov = document.createElement('div');
-    ov.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.88);display:flex;'
-      + 'flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:12px;font:14px system-ui,sans-serif;color:#ddd';
-    ov.innerHTML = `
-      <div style="max-width:900px;text-align:center">Clic : recentrer la fenêtre du capteur sur ce point (flèches : ajuster).
-        Tracer un rectangle : le capteur ne lira plus que cette zone.</div>
-      <div class="sz-wrap" style="position:relative;touch-action:none;cursor:crosshair;max-width:min(900px,100%)">
-        <img style="display:block;max-width:100%;max-height:62vh;min-width:200px;min-height:120px">
-        <div class="sz-rect" style="position:absolute;display:none;border:2px solid #fc3;pointer-events:none"></div>
-      </div>
-      <div class="sz-info" style="min-height:1.2em;text-align:center"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
-        <button type="button" class="sz-center">Recentrer</button>
-        <button type="button" class="sz-full">Plein champ</button>
-        <button type="button" class="sz-close">Fermer</button>
+  addEventListener('DOMContentLoaded', async () => {
+    let z = await getZone();
+    if (!z) return;
+    const pbox = document.getElementById('preview-box');
+    // sous le menu « ROI » (Lucky / Live Stack) ou « Mode » (page principale)
+    const anchor = (document.getElementById('roi-select') || document.getElementById('res-select'))?.closest('.field');
+    if (!anchor || !pbox) return;
+    const f = document.createElement('div');
+    f.className = 'field';
+    f.innerHTML = `<label title="Fenêtre lue par le capteur : placée sur le capteur lui-même (le menu ROI ne fait que recadrer après lecture) ; une petite zone lit plus vite">Zone capteur</label>
+      <div style="display:flex;flex-direction:column;gap:4px;min-width:0">
+        <span class="sz-info hint" style="white-space:normal"></span>
+        <div style="display:flex;gap:4px;flex-wrap:wrap">
+          <button type="button" class="sz-draw" aria-pressed="false" title="Puis sur l'aperçu : clic = recentrer la fenêtre sur ce point, rectangle = ne lire que cette zone (Échap pour finir)">✛ Tracer</button>
+          <button type="button" class="sz-center">Recentrer</button>
+          <button type="button" class="sz-full">Plein champ</button>
+        </div>
       </div>`;
-    document.body.appendChild(ov);
-    const $ = (s) => ov.querySelector(s);
-    const wrap = $('.sz-wrap'), img = $('img'), rect = $('.sz-rect'), info = $('.sz-info');
-    let busy = false, open = true;
+    anchor.insertAdjacentElement('afterend', f);
+    const $ = (s) => f.querySelector(s);
+    const info = $('.sz-info'), btnDraw = $('.sz-draw');
     const show = () => { info.textContent = zoneText(z); };
     show();
-    // instantanés en boucle (l'aperçu MJPEG est en pause pendant un direct
-    // Lucky/Live) ; une erreur (réouverture) fait réessayer un peu plus tard
-    const next = (ms) => setTimeout(() => { if (open) img.src = `/api/sensor_zone/snapshot.jpg?t=${Date.now()}`; }, ms);
-    img.onload = () => { img.dataset.nw = img.naturalWidth; img.dataset.nh = img.naturalHeight; next(150); };
-    img.onerror = () => next(1000);
-    next(0);
 
-    const onKey = (e) => {
-      const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
-      if (e.key === 'Escape') close();
-      if (!d) return;
-      e.preventDefault();
-      const step = e.shiftKey ? 128 : 16;
-      move(z.crop_offset[0] + d[0] * step, z.crop_offset[1] + d[1] * step);
-    };
-    const close = () => { open = false; img.onload = img.onerror = null; ov.remove(); removeEventListener('keydown', onKey); onChange(z); };
-    addEventListener('keydown', onKey);
-    $('.sz-close').onclick = close;
+    const rect = document.createElement('div');
+    rect.style.cssText = 'position:fixed;display:none;border:2px solid #fc3;pointer-events:none;z-index:1000';
+    document.body.appendChild(rect);
 
+    // une réouverture ou un déplacement pendant un empilement le gâcherait
+    const stacking = () => { const s = document.getElementById('btn-stop'); return s && !s.classList.contains('hidden'); };
+    let busy = false;
     async function move(x, y) {
       if (busy) return;
+      if (stacking()) { info.textContent = "Arrêter l'empilement avant de déplacer la zone"; return; }
       busy = true;
       const r = await post('/api/sensor_zone/crop', { x, y });
       busy = false;
@@ -93,6 +96,7 @@
     }
     async function reopen(body) {
       if (busy) return;
+      if (stacking()) { info.textContent = "Arrêter l'empilement avant de changer de zone"; return; }
       busy = true;
       info.textContent = 'Réouverture de la caméra…';
       const r = await post('/api/sensor_zone/roi', body);
@@ -103,67 +107,72 @@
     $('.sz-center').onclick = () => move(0, 0);
     $('.sz-full').onclick = () => reopen({ mode: z.full_mode });
 
-    // pixels de l'image reçue (réduite) → pixels natifs ; décalage du point
-    // depuis le centre du capteur = décalage de la fenêtre + écart au centre
-    const scale = (box) => z.analog[0] / box.nw;
-    const local = (e) => { const w = wrap.getBoundingClientRect(); return { x: e.clientX - w.left, y: e.clientY - w.top }; };
-    let start = null;
-    wrap.addEventListener('pointerdown', (e) => { e.preventDefault(); wrap.setPointerCapture(e.pointerId); start = local(e); });
-    wrap.addEventListener('pointermove', (e) => {
-      if (!start) return;
-      const p = local(e), box = imageBox(img, wrap);
-      Object.assign(rect.style, { display: 'block', left: Math.min(p.x, start.x) + 'px', top: Math.min(p.y, start.y) + 'px',
-        width: Math.abs(p.x - start.x) + 'px', height: Math.abs(p.y - start.y) + 'px' });
-      if (box) {
-        const s = scale(box) / box.k;
-        const r = zonePreview(z, Math.abs(p.x - start.x) * s, Math.abs(p.y - start.y) * s);
-        info.textContent = `Zone ${r.w}×${r.h} · ≈ ${Math.round(r.fps)} i/s`;
-      }
+    let drawing = false;
+    const setDrawing = (on) => {
+      drawing = on;
+      btnDraw.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btnDraw.classList.toggle('btn-primary', on);
+      pbox.style.cursor = on ? 'crosshair' : '';
+      pbox.style.touchAction = on ? 'none' : '';
+      if (on && !view(z)) info.textContent = document.getElementById('live-canvas')
+        ? 'Activer le Direct (avant le lancement) pour tracer sur l’image' : 'Pas d’aperçu';
+      else show();
+    };
+    btnDraw.onclick = () => setDrawing(!drawing);
+    addEventListener('keydown', (e) => {
+      if (!drawing) return;
+      if (e.key === 'Escape') { setDrawing(false); return; }
+      const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (!d || e.target.closest?.('input, select, textarea')) return;
+      e.preventDefault();
+      const step = e.shiftKey ? 128 : 16;
+      move(z.crop_offset[0] + d[0] * step, z.crop_offset[1] + d[1] * step);
     });
-    wrap.addEventListener('pointerup', (e) => {
-      if (!start) return;
-      const a = start, b = local(e), box = imageBox(img, wrap);
+
+    // écran → pixels de sortie du mode → décalage natif depuis le centre du
+    // capteur (= décalage de la fenêtre + écart au centre du mode)
+    const toMode = (v, e) => {
+      const r = v.rect, [bx, by, bw, bh] = v.box;
+      return { x: bx + (e.clientX - r.left) / r.width * bw, y: by + (e.clientY - r.top) / r.height * bh };
+    };
+    const native = () => z.analog[0] / z.size[0];   // 2 en binning
+    let start = null;
+    // phase de capture : la page (zoom, plein écran au double-clic) ne voit
+    // pas ces gestes pendant le tracé
+    const grab = (e) => { e.stopPropagation(); e.preventDefault(); };
+    pbox.addEventListener('pointerdown', (e) => {
+      if (!drawing) return;
+      grab(e);
+      const v = view(z);
+      if (!v) return;
+      pbox.setPointerCapture(e.pointerId);
+      start = { e: { clientX: e.clientX, clientY: e.clientY }, v };
+    }, true);
+    pbox.addEventListener('pointermove', (e) => {
+      if (!drawing || !start) return;
+      grab(e);
+      const a = start.e;
+      Object.assign(rect.style, { display: 'block', left: Math.min(a.clientX, e.clientX) + 'px', top: Math.min(a.clientY, e.clientY) + 'px',
+        width: Math.abs(e.clientX - a.clientX) + 'px', height: Math.abs(e.clientY - a.clientY) + 'px' });
+      const p = toMode(start.v, a), q = toMode(start.v, e), s = native();
+      const r = zonePreview(z, Math.abs(q.x - p.x) * s, Math.abs(q.y - p.y) * s);
+      info.textContent = `Zone ${r.w}×${r.h} · ≈ ${Math.round(r.fps)} i/s`;
+    }, true);
+    pbox.addEventListener('pointerup', (e) => {
+      if (!drawing || !start) return;
+      grab(e);
+      const a = start.e, v = start.v;
       start = null;
       rect.style.display = 'none';
-      if (!box) return;
-      const s = scale(box);
-      const ia = { x: (a.x - box.x) / box.k, y: (a.y - box.y) / box.k };
-      const ib = { x: (b.x - box.x) / box.k, y: (b.y - box.y) / box.k };
-      const cx = (ia.x + ib.x) / 2, cy = (ia.y + ib.y) / 2;
-      const off = { x: Math.round(z.crop_offset[0] + (cx - box.nw / 2) * s),
-                    y: Math.round(z.crop_offset[1] + (cy - box.nh / 2) * s) };
-      if (Math.abs(b.x - a.x) < 8 && Math.abs(b.y - a.y) < 8) {
+      const p = toMode(v, a), q = toMode(v, e), s = native();
+      const off = { x: Math.round(z.crop_offset[0] + ((p.x + q.x) / 2 - z.size[0] / 2) * s),
+                    y: Math.round(z.crop_offset[1] + ((p.y + q.y) / 2 - z.size[1] / 2) * s) };
+      if (Math.abs(e.clientX - a.clientX) < 8 && Math.abs(e.clientY - a.clientY) < 8) {
         move(off.x, off.y);
         return;
       }
-      reopen({ x: off.x, y: off.y, width: Math.round(Math.abs(ib.x - ia.x) * s),
-               height: Math.round(Math.abs(ib.y - ia.y) * s) });
-    });
-  }
-
-  addEventListener('DOMContentLoaded', async () => {
-    const z0 = await getZone();
-    if (!z0) return;
-    // sous le menu « ROI » (Lucky / Live Stack) ou « Mode » (page principale)
-    const anchor = (document.getElementById('roi-select') || document.getElementById('res-select'))?.closest('.field');
-    if (!anchor) return;
-    const f = document.createElement('div');
-    f.className = 'field';
-    f.innerHTML = `<label title="Fenêtre lue par le capteur : placée sur le capteur lui-même (le menu ROI ne fait que recadrer après lecture) ; une petite zone lit plus vite">Zone capteur</label>
-      <button type="button" class="btn-ghost" style="white-space:normal;text-align:left"></button>`;
-    anchor.insertAdjacentElement('afterend', f);
-    const btn = f.querySelector('button');
-    const label = (z) => { btn.textContent = '✛ ' + zoneText(z); };
-    label(z0);
-    btn.onclick = async () => {
-      // une réouverture ou un déplacement pendant un empilement le gâcherait
-      const stop = document.getElementById('btn-stop');
-      if (stop && !stop.classList.contains('hidden')) {
-        alert("Arrêter l'empilement avant de déplacer la zone capteur.");
-        return;
-      }
-      const z = await getZone();
-      if (z) openDialog(z, label);
-    };
+      reopen({ x: off.x, y: off.y, width: Math.round(Math.abs(q.x - p.x) * s), height: Math.round(Math.abs(q.y - p.y) * s) });
+    }, true);
+    for (const t of ['click', 'dblclick']) pbox.addEventListener(t, (e) => { if (drawing) grab(e); }, true);
   });
 })();

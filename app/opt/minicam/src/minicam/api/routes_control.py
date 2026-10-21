@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 
 from fastapi import Request, APIRouter, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from typing import Any
 
@@ -216,27 +216,6 @@ def _zone_busy(app: Any) -> str | None:
 async def sensor_zone(request: Request) -> JSONResponse:
     """Fenêtre du capteur (sensor_zone.js) ; null si le driver n'en a pas."""
     return JSONResponse(request.app.state.camera.zone_status())
-
-
-@router.get("/api/sensor_zone/snapshot.jpg")
-async def sensor_zone_snapshot(request: Request) -> Response:
-    """Image du moment, réduite comme l'aperçu : le flux MJPEG est en pause
-    quand un client /ws/raw (direct Lucky/Live) est branché."""
-    import cv2
-    from minicam.api.routes_preview import _downscale_for_preview
-    camera = request.app.state.camera
-
-    def grab() -> bytes | None:
-        ok, buf = cv2.imencode(".jpg", _downscale_for_preview(camera.capture_preview()),
-                               [cv2.IMWRITE_JPEG_QUALITY, 80])
-        return buf.tobytes() if ok else None
-    try:
-        data = await asyncio.get_event_loop().run_in_executor(None, grab)
-    except RuntimeError as e:   # caméra fermée ou en réouverture
-        return Response(str(e), status_code=503)
-    if data is None:
-        return Response(status_code=503)
-    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/api/sensor_zone/crop")
