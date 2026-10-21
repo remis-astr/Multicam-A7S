@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 
 from fastapi import Request, APIRouter, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from typing import Any
 
@@ -199,6 +199,81 @@ async def _broadcast(app: Any, event: dict[str, Any]) -> None:
 @router.get("/status")
 async def status() -> dict[str, Any]:
     return {"ok": True}
+
+
+def _zone_busy(app: Any) -> str | None:
+    """Une réouverture de la caméra couperait ces travaux."""
+    from minicam.api import routes_ser
+    rec = routes_ser._rec
+    if rec is not None and rec.state in ("recording", "flushing"):
+        return "enregistrement SER en cours"
+    if getattr(app.state, "tl_running", False):
+        return "timelapse en cours"
+    return None
+
+
+@router.get("/api/sensor_zone")
+async def sensor_zone(request: Request) -> JSONResponse:
+    """Fenêtre du capteur (sensor_zone.js) ; null si le driver n'en a pas."""
+    return JSONResponse(request.app.state.camera.zone_status())
+
+
+@router.get("/api/sensor_zone/snapshot.jpg")
+async def sensor_zone_snapshot(request: Request) -> Response:
+    """Image du moment, réduite comme l'aperçu : le flux MJPEG est en pause
+    quand un client /ws/raw (direct Lucky/Live) est branché."""
+    import cv2
+    from minicam.api.routes_preview import _downscale_for_preview
+    camera = request.app.state.camera
+
+    def grab() -> bytes | None:
+        ok, buf = cv2.imencode(".jpg", _downscale_for_preview(camera.capture_preview()),
+                               [cv2.IMWRITE_JPEG_QUALITY, 80])
+        return buf.tobytes() if ok else None
+    try:
+        data = await asyncio.get_event_loop().run_in_executor(None, grab)
+    except RuntimeError as e:   # caméra fermée ou en réouverture
+        return Response(str(e), status_code=503)
+    if data is None:
+        return Response(status_code=503)
+    return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/sensor_zone/crop")
+async def sensor_zone_crop(request: Request) -> JSONResponse:
+    """Déplace la fenêtre pendant le flux, sans réouverture."""
+    body = await request.json()
+    camera = request.app.state.camera
+    try:
+        await asyncio.get_event_loop().run_in_executor(
+            None, camera.set_crop, int(body.get("x", 0)), int(body.get("y", 0)))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return JSONResponse(camera.zone_status())
+
+
+@router.post("/api/sensor_zone/roi")
+async def sensor_zone_roi(request: Request) -> JSONResponse:
+    """Fenêtre libre (mode "zone") ou, avec "mode", retour à un mode fixe :
+    caméra rouverte."""
+    body = await request.json()
+    camera = request.app.state.camera
+    busy = _zone_busy(request.app)
+    if busy:
+        return JSONResponse({"error": busy}, status_code=409)
+    loop = asyncio.get_event_loop()
+    try:
+        if body.get("mode"):
+            await loop.run_in_executor(None, camera.set_mode, str(body["mode"]))
+        else:
+            await loop.run_in_executor(None, camera.set_zone, int(body["width"]), int(body["height"]),
+                                       int(body.get("x", 0)), int(body.get("y", 0)))
+    except (KeyError, ValueError) as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:  # noqa: BLE001 — caméra qui ne rouvre pas
+        log.error("sensor_zone/roi : %s", e)
+        return JSONResponse({"error": str(e)}, status_code=500)
+    return JSONResponse(camera.zone_status())
 
 
 @router.get("/healthz")

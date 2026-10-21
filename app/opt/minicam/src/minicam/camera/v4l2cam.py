@@ -106,6 +106,16 @@ def _ioctl(fd: int, req: int, buf) -> None:
             continue
 
 
+def set_subdev_ctrl(subdev: str, cid: int, value: int) -> None:
+    """Contrôle du capteur hors flux (taille de la fenêtre libre : le driver
+    la refuse pendant le flux, et le VIN la lit au S_FMT qui suit)."""
+    fd = os.open(subdev, os.O_RDWR)
+    try:
+        _ioctl(fd, VIDIOC_S_CTRL, bytearray(struct.pack("<Ii", cid, value)))
+    finally:
+        os.close(fd)
+
+
 @dataclass
 class Frame:
     array: np.ndarray | None  # (height, width) uint16, 0..2**bits-1 ; None si non copiée

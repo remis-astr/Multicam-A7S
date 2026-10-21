@@ -65,7 +65,7 @@ def _mem_available() -> int:
 def _geometry(camera, bits: int, roi: tuple[int, int] | None) -> dict[str, Any]:
     """Boîte du ROI dans l'image capturée (pleine largeur du capteur) et
     taille d'une image SER."""
-    mode = camera.profile.get_raw_mode(camera.raw_mode)
+    mode = camera.current_mode
     dw, dh = mode.delivered_size
     x0, y0, w, h = _center_box(dw, dh, roi)
     x0 += ((mode.size[0] - dw) // 2) & ~1    # modes à crop_width : RAW non recadré

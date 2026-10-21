@@ -63,7 +63,7 @@ async def guide_frame(request: Request) -> Response:
         "X-Raw-Mode": camera.raw_mode,
         # binning 2×2 matériel du mode (RawMode.binned) : le nom ne suffit pas
         # à le déduire (ex. « fast_990 » est binné sans suffixe « _bin »)
-        "X-Binned": "1" if camera.profile.get_raw_mode(camera.raw_mode).binned else "0",
+        "X-Binned": "1" if camera.current_mode.binned else "0",
         "X-Sensor": camera.sensor,
         "X-Exposure-Us": str(meta.get("ExposureTime", camera.exposure_us)),
         "X-Gain": f"{meta.get('AnalogueGain', camera.gain):.4f}",

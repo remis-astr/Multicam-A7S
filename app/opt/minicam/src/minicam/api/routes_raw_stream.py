@@ -253,7 +253,7 @@ class PreselectStream:
     def _score(self, request) -> None:
         try:
             cam = self.camera
-            mode = cam.profile.get_raw_mode(cam.raw_mode)
+            mode = cam.current_mode
             # Changement de mode en cours : image d'une autre taille, ignorée
             if tuple(request.config["raw"]["size"]) != mode.size:
                 return

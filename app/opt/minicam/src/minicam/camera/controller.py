@@ -4,6 +4,7 @@ import ctypes
 import logging
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +13,9 @@ import numpy as np
 
 from minicam.config import load_config, read_state, write_state
 from minicam.camera.request import FrameRequest
-from minicam.camera.sensors import SENSOR_PROFILES, bits_from_format, get_sensor_profile
-from minicam.camera.v4l2cam import V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera, find_sensor
+from minicam.camera.sensors import SENSOR_PROFILES, RawMode, bits_from_format, get_sensor_profile
+from minicam.camera.v4l2cam import (V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera, find_sensor,
+                                    set_subdev_ctrl)
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +100,11 @@ class CameraController:
         self.saturation: float = float(state.get("saturation", 1.0))
         self.brightness: float = float(state.get("brightness", 0.0))
         self.noise_reduction: int = int(state.get("noise_reduction", 1))
+        # Fenêtre du capteur (profile.zone) : décalage depuis la position
+        # centrée du mode, pixels natifs de l'image, déplacé pendant le flux ;
+        # taille du mode "zone" (fenêtre libre).
+        self.crop_offset: tuple[int, int] = tuple(state.get("crop_offset", (0, 0)))
+        self.zone_size: tuple[int, int] = tuple(state.get("zone_size", (1024, 768)))
         self._lock = threading.Lock()
         self._cam: V4L2Camera | None = None
         self._thread: threading.Thread | None = None
@@ -124,11 +131,21 @@ class CameraController:
         self.frame_interval: float | None = None
 
     # --- modes ---------------------------------------------------------------
+    def _mode_info(self, mode: RawMode) -> RawMode:
+        """Le mode "zone" prend la taille choisie (zone_size)."""
+        if mode.name == "zone" and self.profile.zone:
+            return replace(mode, size=self.zone_size, analog=self.zone_size)
+        return mode
+
+    @property
+    def current_mode(self) -> RawMode:
+        return self._mode_info(self.profile.get_raw_mode(self.raw_mode))
+
     def _raw_stream(self) -> tuple[tuple[int, int], str]:
         """True sensor capture size+format of the selected raw_mode. Use
         `raw_size` for data as delivered (modes with a `crop_width` deliver
         a narrower width than they capture)."""
-        mode = self.profile.get_raw_mode(self.raw_mode)
+        mode = self.current_mode
         return mode.size, mode.format
 
     @property
@@ -138,17 +155,17 @@ class CameraController:
 
     @property
     def raw_size(self) -> tuple[int, int]:
-        return self.profile.get_raw_mode(self.raw_mode).delivered_size
+        return self.current_mode.delivered_size
 
     @property
     def bayer_pattern(self) -> str:
-        return self.profile.get_raw_mode(self.raw_mode).bayer
+        return self.current_mode.bayer
 
     def _apply_width_crop(self, raw_arr: np.ndarray) -> np.ndarray:
         """Center-crop a captured RAW array's width to the mode's crop_width,
         if set (see RawMode.crop_width). Here RAW is plain uint16 pixels, so
         only the Bayer phase constrains the offset (even)."""
-        mode = self.profile.get_raw_mode(self.raw_mode)
+        mode = self.current_mode
         if mode.crop_width is None:
             return raw_arr
         x0 = (mode.size[0] - mode.crop_width) // 2 & ~1
@@ -157,10 +174,20 @@ class CameraController:
     # --- ouverture / fermeture -----------------------------------------------
     def open(self) -> None:
         with self._lock:
-            mode = self.profile.get_raw_mode(self.raw_mode)
+            mode = self.current_mode
             cam = V4L2Camera(mode.size[0], mode.size[1], bayer=mode.bayer,
                              sensor_prefix=self.sensor + "_mipi",
                              bits=bits_from_format(mode.format))
+            zone = self.profile.zone
+            if zone and cam.subdev:
+                # taille de la fenêtre libre avant le S_FMT ; position prise
+                # au démarrage du flux
+                if mode.name == "zone":
+                    for cid, v in zip(zone.ctrl_roi, mode.size):
+                        set_subdev_ctrl(cam.subdev, cid, v)
+                self.crop_offset = self._clamp_crop(mode, *self.crop_offset)
+                for cid, v in zip(zone.ctrl_crop, self.crop_offset):
+                    set_subdev_ctrl(cam.subdev, cid, v)
             cam.start()
             self._cam = cam
             try:
@@ -217,7 +244,7 @@ class CameraController:
                 self._frame = frame
                 self._cond.notify_all()
             if self._frame_callbacks and frame.array is not None:
-                mode = self.profile.get_raw_mode(self.raw_mode)
+                mode = self.current_mode
                 request = FrameRequest(frame.array, mode.size, self._metadata(frame))
                 for fn in list(self._frame_callbacks):
                     try:
@@ -287,6 +314,81 @@ class CameraController:
             self.open()
         self._persist()
         log.info("Raw mode set to %s", self.raw_mode)
+
+    # --- fenêtre du capteur (profile.zone) -----------------------------------
+    def _clamp_crop(self, mode: RawMode, x: int, y: int) -> tuple[int, int]:
+        """Décalage borné au capteur et ramené vers 0 sur un pas de 4, comme
+        le driver : la valeur gardée est la position réelle."""
+        zone = self.profile.zone
+        if zone is None or mode.analog is None:
+            return (0, 0)
+        out = []
+        for v, a, s in zip((x, y), zone.array, mode.analog):
+            m = (a - s) // 2
+            v = max(-m, min(m, int(v)))
+            out.append(v // 4 * 4 if v >= 0 else -((-v) // 4 * 4))
+        return out[0], out[1]
+
+    def set_crop(self, x: int, y: int) -> tuple[int, int]:
+        """Déplace la fenêtre du mode courant pendant le flux (pas de
+        réouverture) ; effet sur le capteur 2 images plus tard."""
+        zone = self.profile.zone
+        if zone is None:
+            raise ValueError(f"{self.sensor} : fenêtre du capteur non déplaçable")
+        with self._lock:
+            self.crop_offset = self._clamp_crop(self.current_mode, x, y)
+            if self._cam is not None:
+                for cid, v in zip(zone.ctrl_crop, self.crop_offset):
+                    self._cam.set_ctrl(cid, v)
+        self._persist()
+        log.info("Fenêtre du capteur décalée de %s", self.crop_offset)
+        return self.crop_offset
+
+    def set_zone(self, width: int, height: int, x: int, y: int) -> None:
+        """Passe dans le mode "zone" (fenêtre libre width x height, pixels
+        natifs, décalée de x, y depuis le centre) : caméra rouverte."""
+        zone = self.profile.zone
+        if zone is None:
+            raise ValueError(f"{self.sensor} : pas de fenêtre libre")
+        size = []
+        for v, lo, hi, st in zip((width, height), zone.roi_min, zone.roi_max, zone.roi_step):
+            v = lo + round((max(lo, min(hi, int(v))) - lo) / st) * st
+            size.append(min(v, hi - (hi - lo) % st))
+        # le VIN prend le premier mode de cette taille : éviter celles des
+        # modes fixes (binnés surtout, champ double)
+        fixed = {m.size for m in self.profile.raw_modes if m.name != "zone"}
+        if tuple(size) in fixed:
+            size[0] += -zone.roi_step[0] if size[0] - zone.roi_step[0] >= zone.roi_min[0] else zone.roi_step[0]
+        reopen = self._cam is not None
+        with self._lock:
+            self._stop_locked()
+            self.zone_size = (size[0], size[1])
+            self.raw_mode = "zone"
+            self.crop_offset = self._clamp_crop(self.current_mode, x, y)
+        if reopen:
+            self.open()
+        self._persist()
+        log.info("Fenêtre libre %dx%d, décalage %s", size[0], size[1], self.crop_offset)
+
+    def zone_status(self) -> dict[str, Any] | None:
+        zone = self.profile.zone
+        if zone is None:
+            return None
+        mode = self.current_mode
+        return {
+            "array": list(zone.array), "roi_min": list(zone.roi_min), "roi_max": list(zone.roi_max),
+            "roi_step": list(zone.roi_step),
+            "timing": {"clock_hz": zone.clock_hz, "line_clk_per_bit": zone.line_clk_per_bit,
+                       "line_extra": zone.line_extra, "line_min": zone.line_min,
+                       "vblank": zone.vblank, "bits": zone.bits},
+            "crop_offset": list(self.crop_offset),
+            "crop_range": [(a - s) // 2 for a, s in zip(zone.array, mode.analog)] if mode.analog else [0, 0],
+            "mode": mode.name, "size": list(mode.size), "analog": list(mode.analog) if mode.analog else None,
+            "binned": mode.binned,
+            # plein champ le plus léger (binné de préférence) pour choisir une zone
+            "full_mode": min((m for m in self.profile.raw_modes if m.analog == zone.array),
+                             key=lambda m: m.size[0] * m.size[1]).name,
+        }
 
     def reset_mode_to_default(self) -> None:
         """Revenir (caméra fermée) au mode par défaut, persisté pour le
@@ -528,8 +630,9 @@ class CameraController:
             "raw_modes_info": [
                 {"name": m.name, "width": m.delivered_size[0], "height": m.delivered_size[1],
                  "binned": m.binned, "bits": bits_from_format(m.format)}
-                for m in self.profile.raw_modes
+                for m in map(self._mode_info, self.profile.raw_modes)
             ],
+            "sensor_zone": self.zone_status(),
             "raw_size": list(self.raw_size),
             "fps": round(1 / self.frame_interval, 2) if self.frame_interval else None,
             "wb_red": self.wb_red,
@@ -557,5 +660,7 @@ class CameraController:
             "saturation": self.saturation,
             "brightness": self.brightness,
             "noise_reduction": self.noise_reduction,
+            "crop_offset": list(self.crop_offset),
+            "zone_size": list(self.zone_size),
         })
         write_state(state)

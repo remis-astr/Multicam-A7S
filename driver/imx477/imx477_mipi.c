@@ -29,6 +29,15 @@
  * 840 MHz. Long poses: frame length, then the sensor's x2^n shift (n <= 7),
  * then a longer line, as on the Pi.
  *
+ * Movable crop (2026-10-21): "Crop X/Y Offset" move the analog window
+ * (X/Y_ADD_STA/END) from its table position, in image pixels (flip taken into
+ * account, positive = right/down in the image), in steps of 4 so the Bayer
+ * phase never changes, clamped to the 4056x3040 array. Applied at stream start
+ * and live while streaming (measured: frame N+2, no torn frame, no loss).
+ * Free window ("ROI Width/Height"): the last mode, native 12/10-bit, its size
+ * set by the controls while not streaming (the VIN reads sensor_win_sizes at
+ * S_FMT, so request the new size afterwards), built on the 1916x1080 table.
+ *
  * TO VALIDATE ON HARDWARE (nothing here has run yet):
  *  - power-up: the HQ camera's regulators are enabled by connector pin 11
  *    (PE8 here): measured 2026-10-17, the sensor answers 173 ms after PE8
@@ -102,6 +111,30 @@ MODULE_LICENSE("GPL");
 #define IMX477_EXPOSURE_MIN	4
 #define IMX477_VBLANK_MIN	48
 #define IMX477_ANA_GAIN_MAX	978		/* 22.26x */
+#define IMX477_X_ADD_STA	0x0344	/* 16 bits each: STA, then END at +4 */
+#define IMX477_Y_ADD_STA	0x0346
+#define IMX477_X_ADD_END	0x0348
+#define IMX477_Y_ADD_END	0x034a
+#define IMX477_X_OUT_SIZE	0x034c
+#define IMX477_Y_OUT_SIZE	0x034e
+#define IMX477_DIG_CROP_W	0x040c
+#define IMX477_DIG_CROP_H	0x040e
+#define IMX477_ARRAY_W		4056
+#define IMX477_ARRAY_H		3040
+
+/* Custom controls, same ids as Rpicamera3's IMX585 driver */
+#define V4L2_CID_IMX477_BASE		(V4L2_CID_USER_BASE + 0x2000)
+#define V4L2_CID_IMX477_CROP_X		(V4L2_CID_IMX477_BASE + 10)
+#define V4L2_CID_IMX477_CROP_Y		(V4L2_CID_IMX477_BASE + 11)
+#define V4L2_CID_IMX477_ROI_WIDTH	(V4L2_CID_IMX477_BASE + 12)
+#define V4L2_CID_IMX477_ROI_HEIGHT	(V4L2_CID_IMX477_BASE + 13)
+#define IMX477_ROI_MIN_W	256
+#define IMX477_ROI_MIN_H	128
+#define IMX477_ROI_MAX_W	4048
+#define IMX477_ROI_STEP_W	16
+#define IMX477_ROI_STEP_H	4
+#define IMX477_ROI_DEF_W	1024
+#define IMX477_ROI_DEF_H	768
 
 /* nominal exposure line (4400 / 148.5 MHz) in pixel clocks at 840 MHz, x9 */
 #define IMX477_NOMINAL_X9	224000		/* 4400 x 840 / 148.5 x 9 */
@@ -164,11 +197,16 @@ struct imx477_mode {
 	struct regval_list *regs;
 	unsigned int nregs;
 	bool binned;		/* 2x2 binning (0x0900 = 1 in the table) */
+	bool roi;		/* free window: size from the ROI controls */
+	unsigned int x0, y0, aw, ah;	/* analog window of the table */
 };
 
-#define IMX477_MODE(w, h, frm, tab) {w, h, frm, tab, ARRAY_SIZE(tab), false},
+#define IMX477_MODE(w, h, frm, tab) {w, h, frm, tab, ARRAY_SIZE(tab)},
 static struct imx477_mode imx477_modes[] = {
 	IMX477_PI_MODES
+	/* free window, last: native crop registers of the 1916x1080 mode */
+	{IMX477_ROI_DEF_W, IMX477_ROI_DEF_H, 0, imx477_mode_1080p_regs,
+	 ARRAY_SIZE(imx477_mode_1080p_regs), false, true},
 };
 #undef IMX477_MODE
 #define N_MODES ARRAY_SIZE(imx477_modes)
@@ -194,33 +232,74 @@ static unsigned int imx477_line_length_min(const struct imx477_mode *m, int bpp)
 	return (unsigned int)ll;
 }
 
+/* 16-bit big-endian value of a table register pair, 0 if absent */
+static unsigned int imx477_table16(const struct imx477_mode *m, unsigned int reg)
+{
+	unsigned int v = 0;
+	int j;
+
+	for (j = 0; j < m->nregs; j++) {
+		if (m->regs[j].addr == reg)
+			v |= m->regs[j].data << 8;
+		else if (m->regs[j].addr == reg + 1)
+			v |= m->regs[j].data;
+	}
+	return v;
+}
+
+static void imx477_build_window(int i)
+{
+	struct imx477_mode *m = &imx477_modes[i];
+	struct sensor_win_size *w = &sensor_win_sizes[i];
+	int bpp = m->binned ? 10 : 12;
+
+	w->width = m->width;
+	w->height = m->height;
+	w->hts = imx477_line_length_min(m, bpp);
+	w->vts = max(m->frm_length, m->height + IMX477_VBLANK_MIN);
+	w->pclk = IMX477_PIXEL_RATE;
+	w->mipi_bps = 2 * IMX477_LINK_FREQ;
+	w->fps_fixed = IMX477_PIXEL_RATE / (w->hts * w->vts);
+	w->bin_factor = 1;
+	w->intg_min = 1 << 4;
+	w->intg_max = IMX477_EXP_LINES_MAX << 4;
+	w->gain_min = 1 << 4;
+	w->gain_max = IMX477_GAIN_Q4_MAX;
+	w->top_clk = 300000000;
+	w->isp_clk = 297000000;
+}
+
+/* Free window size (already on the control steps), centred, start on 4 */
+static void imx477_set_roi(unsigned int width, unsigned int height)
+{
+	struct imx477_mode *m = &imx477_modes[N_MODES - 1];
+
+	m->width = m->aw = width;
+	m->height = m->ah = height;
+	m->x0 = ((IMX477_ARRAY_W - width) / 2) & ~3U;
+	m->y0 = ((IMX477_ARRAY_H - height) / 2) & ~3U;
+	imx477_build_window(N_MODES - 1);
+}
+
 static void imx477_build_windows(void)
 {
 	int i, j;
 
 	for (i = 0; i < N_MODES; i++) {
 		struct imx477_mode *m = &imx477_modes[i];
-		struct sensor_win_size *w = &sensor_win_sizes[i];
-		int bpp;
 
 		for (j = 0; j < m->nregs; j++)
 			if (m->regs[j].addr == 0x0900 && m->regs[j].data == 0x01)
 				m->binned = true;
-		bpp = m->binned ? 10 : 12;
-		w->width = m->width;
-		w->height = m->height;
-		w->hts = imx477_line_length_min(m, bpp);
-		w->vts = max(m->frm_length, m->height + IMX477_VBLANK_MIN);
-		w->pclk = IMX477_PIXEL_RATE;
-		w->mipi_bps = 2 * IMX477_LINK_FREQ;
-		w->fps_fixed = IMX477_PIXEL_RATE / (w->hts * w->vts);
-		w->bin_factor = 1;
-		w->intg_min = 1 << 4;
-		w->intg_max = IMX477_EXP_LINES_MAX << 4;
-		w->gain_min = 1 << 4;
-		w->gain_max = IMX477_GAIN_Q4_MAX;
-		w->top_clk = 300000000;
-		w->isp_clk = 297000000;
+		if (m->roi) {
+			imx477_set_roi(m->width, m->height);
+			continue;
+		}
+		m->x0 = imx477_table16(m, IMX477_X_ADD_STA);
+		m->y0 = imx477_table16(m, IMX477_Y_ADD_STA);
+		m->aw = imx477_table16(m, IMX477_X_ADD_END) + 1 - m->x0;
+		m->ah = imx477_table16(m, IMX477_Y_ADD_END) + 1 - m->y0;
+		imx477_build_window(i);
 	}
 }
 
@@ -230,6 +309,36 @@ static void imx477_build_windows(void)
 static unsigned int imx477_line_len;	/* LINE_LENGTH of the current stream */
 static unsigned int imx477_base_vts;	/* frame length for the requested fps */
 static unsigned int imx477_ana_code, imx477_dgain = 0x100;
+static int imx477_crop_x, imx477_crop_y;	/* image pixels from the table position */
+static bool imx477_streaming;
+
+/* Start of the analog window: table start + offset, clamped to the array,
+ * offset in multiples of 4 (Bayer phase kept, binned or not). */
+static unsigned int imx477_crop_start(unsigned int start, unsigned int size,
+				      unsigned int array, int off)
+{
+	int d = clamp_t(int, off, -(int)start, (int)(array - size) - (int)start);
+
+	return start + (d >= 0 ? d & ~3 : -(-d & ~3));
+}
+
+static int imx477_write_window(struct v4l2_subdev *sd, const struct imx477_mode *m)
+{
+	int ox = flip & 1 ? -imx477_crop_x : imx477_crop_x;
+	int oy = flip & 2 ? -imx477_crop_y : imx477_crop_y;
+	unsigned int x = imx477_crop_start(m->x0, m->aw, IMX477_ARRAY_W, ox);
+	unsigned int y = imx477_crop_start(m->y0, m->ah, IMX477_ARRAY_H, oy);
+	int ret;
+
+	ret = sensor_write(sd, IMX477_GROUP_HOLD, 0x01);
+	ret |= imx477_write16(sd, IMX477_X_ADD_STA, x);
+	ret |= imx477_write16(sd, IMX477_Y_ADD_STA, y);
+	ret |= imx477_write16(sd, IMX477_X_ADD_END, x + m->aw - 1);
+	ret |= imx477_write16(sd, IMX477_Y_ADD_END, y + m->ah - 1);
+	ret |= sensor_write(sd, IMX477_GROUP_HOLD, 0x00);
+	sensor_dbg("window %ux%u at %u,%u\n", m->aw, m->ah, x, y);
+	return ret ? -EIO : 0;
+}
 
 /* ------------------------------------------------------------------------
  * Exposure: exp_val in Q4 nominal 29.63 us lines (see the header).
@@ -531,6 +640,17 @@ static int sensor_reg_init(struct sensor_info *info)
 	ret = imx477_write_table(sd, m->regs, m->nregs, "mode");
 	if (ret < 0)
 		return ret;
+	if (m->roi) {
+		ret = imx477_write16(sd, IMX477_DIG_CROP_W, m->width);
+		ret |= imx477_write16(sd, IMX477_DIG_CROP_H, m->height);
+		ret |= imx477_write16(sd, IMX477_X_OUT_SIZE, m->width);
+		ret |= imx477_write16(sd, IMX477_Y_OUT_SIZE, m->height);
+		if (ret)
+			return -EIO;
+	}
+	ret = imx477_write_window(sd, m);
+	if (ret)
+		return ret;
 	ret = sensor_write(sd, IMX477_CSI_DT_FMT_H, bpp);
 	ret |= sensor_write(sd, IMX477_CSI_DT_FMT_L, bpp);
 	ret |= sensor_write(sd, IMX477_IOP_PXCK_DIV, bpp);
@@ -554,15 +674,20 @@ static int sensor_reg_init(struct sensor_info *info)
 	imx477_write_gain(sd, imx477_ana_code, imx477_dgain);
 
 	ret = sensor_write(sd, IMX477_MODE_SELECT, 0x01);
-	sensor_print("s_fmt %ux%u%s RAW%d, line %u, frame %u\n", wsize->width, wsize->height,
-		     m->binned ? " binned" : "", bpp, imx477_line_len, imx477_base_vts);
+	imx477_streaming = !ret;
+	sensor_print("s_fmt %ux%u%s%s RAW%d, line %u, frame %u, crop %d,%d\n",
+		     wsize->width, wsize->height, m->binned ? " binned" : "",
+		     m->roi ? " roi" : "", bpp, imx477_line_len, imx477_base_vts,
+		     imx477_crop_x, imx477_crop_y);
 	return ret;
 }
 
 static int sensor_s_stream(struct v4l2_subdev *sd, int enable)
 {
-	if (!enable)
+	if (!enable) {
+		imx477_streaming = false;
 		return sensor_write(sd, IMX477_MODE_SELECT, 0x00);
+	}
 	return sensor_reg_init(to_state(sd));
 }
 
@@ -606,6 +731,27 @@ static int sensor_s_ctrl(struct v4l2_ctrl *ctrl)
 		return sensor_s_exp(sd, ctrl->val);
 	case V4L2_CID_ANALOGUE_GAIN:
 		return sensor_s_analogue_gain(sd, ctrl->val);
+	case V4L2_CID_IMX477_CROP_X:
+	case V4L2_CID_IMX477_CROP_Y:
+		if (ctrl->id == V4L2_CID_IMX477_CROP_X)
+			imx477_crop_x = ctrl->val;
+		else
+			imx477_crop_y = ctrl->val;
+		if (imx477_streaming && info->current_wins)
+			return imx477_write_window(sd, imx477_mode_of(info->current_wins));
+		return 0;
+	case V4L2_CID_IMX477_ROI_WIDTH:
+	case V4L2_CID_IMX477_ROI_HEIGHT: {
+		struct imx477_mode *roi = &imx477_modes[N_MODES - 1];
+
+		if (imx477_streaming)
+			return -EBUSY;
+		if (ctrl->id == V4L2_CID_IMX477_ROI_WIDTH)
+			imx477_set_roi(ctrl->val, roi->height);
+		else
+			imx477_set_roi(roi->width, ctrl->val);
+		return 0;
+	}
 	}
 	return -EINVAL;
 }
@@ -613,6 +759,30 @@ static int sensor_s_ctrl(struct v4l2_ctrl *ctrl)
 static const struct v4l2_ctrl_ops sensor_ctrl_ops = {
 	.g_volatile_ctrl = sensor_g_ctrl,
 	.s_ctrl = sensor_s_ctrl,
+};
+
+static const struct v4l2_ctrl_config imx477_ctrl_cfgs[] = {
+	{
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_IMX477_CROP_X,
+		.name = "Crop X Offset", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = -IMX477_ARRAY_W, .max = IMX477_ARRAY_W, .step = 1, .def = 0,
+		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_IMX477_CROP_Y,
+		.name = "Crop Y Offset", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = -IMX477_ARRAY_H, .max = IMX477_ARRAY_H, .step = 1, .def = 0,
+		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_IMX477_ROI_WIDTH,
+		.name = "ROI Width", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = IMX477_ROI_MIN_W, .max = IMX477_ROI_MAX_W,
+		.step = IMX477_ROI_STEP_W, .def = IMX477_ROI_DEF_W,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_IMX477_ROI_HEIGHT,
+		.name = "ROI Height", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = IMX477_ROI_MIN_H, .max = IMX477_ARRAY_H,
+		.step = IMX477_ROI_STEP_H, .def = IMX477_ROI_DEF_H,
+	},
 };
 
 static const struct v4l2_subdev_core_ops sensor_core_ops = {
@@ -655,9 +825,9 @@ static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_o
 	struct sensor_info *info = to_state(sd);
 	struct v4l2_ctrl_handler *handler = &info->handler;
 	struct v4l2_ctrl *ctrl;
-	int ret = 0;
+	int ret = 0, i;
 
-	v4l2_ctrl_handler_init(handler, 3);
+	v4l2_ctrl_handler_init(handler, 3 + ARRAY_SIZE(imx477_ctrl_cfgs));
 	ctrl = v4l2_ctrl_new_std(handler, ops, V4L2_CID_EXPOSURE, 1 << 4,
 				 IMX477_EXP_LINES_MAX << 4, 1, 1000 << 4);
 	if (ctrl)
@@ -668,6 +838,8 @@ static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_o
 	ctrl = v4l2_ctrl_new_std(handler, ops, V4L2_CID_ANALOGUE_GAIN, 0, IMX477_ANA_GAIN_MAX, 1, 0);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	for (i = 0; i < ARRAY_SIZE(imx477_ctrl_cfgs); i++)
+		v4l2_ctrl_new_custom(handler, &imx477_ctrl_cfgs[i], NULL);
 	if (handler->error) {
 		ret = handler->error;
 		v4l2_ctrl_handler_free(handler);

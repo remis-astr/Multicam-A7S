@@ -42,12 +42,43 @@ class RawMode:
     # asserts this) — a width libcamera can't actually deliver would trip
     # that check.
     crop_width: int | None = None
+    # Analog window read by the sensor, in native pixels (binned modes read
+    # twice their output size) — set for sensors whose window can be moved
+    # (SensorProfile.zone); None otherwise.
+    analog: tuple[int, int] | None = None
 
     @property
     def delivered_size(self) -> tuple[int, int]:
         """RAW/main size as seen by everything downstream of capture (UI,
         FITS header, WS metadata) — `size` narrowed to `crop_width` if set."""
         return (self.crop_width or self.size[0], self.size[1])
+
+
+@dataclass(frozen=True)
+class SensorZone:
+    """Movable sensor window and free-size "zone" mode of a driver (A7S
+    imx477_mipi, 2026-10-21): custom subdev controls, same ids as the IMX585
+    driver of Rpicamera3. Offsets are native pixels of the image (positive =
+    right/down) from the mode's centred position, applied live; the zone size
+    is set while the stream is off. Timing: LINE_LENGTH = max(width x bits x
+    line_clk_per_bit + line_extra, line_min), FRAME_LENGTH = height + vblank,
+    measured equal to the real frame rates within 0.1 %."""
+    array: tuple[int, int]
+    roi_min: tuple[int, int]
+    roi_max: tuple[int, int]
+    roi_step: tuple[int, int]
+    ctrl_crop: tuple[int, int]      # Crop X/Y Offset
+    ctrl_roi: tuple[int, int]       # ROI Width/Height
+    clock_hz: float
+    line_clk_per_bit: float
+    line_extra: int
+    line_min: int
+    vblank: int
+    bits: int = 12
+
+    def fps(self, width: int, height: int) -> float:
+        line = max(width * self.bits * self.line_clk_per_bit + self.line_extra, self.line_min)
+        return self.clock_hz / (line * (height + self.vblank))
 
 
 @dataclass(frozen=True)
@@ -76,6 +107,8 @@ class SensorProfile:
     # libcamera du capteur). Secours seulement : le flux /ws/raw transmet la
     # valeur que libcamera renvoie image par image (SensorBlackLevels).
     black_level: int = 0
+    # Movable window and "zone" mode (last of raw_modes), if the driver has them
+    zone: SensorZone | None = None
 
     def get_raw_mode(self, name: str) -> RawMode:
         for m in self.raw_modes:
@@ -195,34 +228,45 @@ IMX462 = SensorProfile(
 #
 # "fast_990" is the one stock mode already in the upstream driver — no
 # kernel change needed for it, included here at zero cost.
+#
+# A7S: every window can be moved on the sensor while streaming, and "zone"
+# is a free-size native window (SensorZone). `analog` = window read, from
+# the driver's register tables (X/Y_ADD_STA..END).
 IMX477 = SensorProfile(
     name="imx477",
     raw_modes=[
-        RawMode("1080p",         (1916, 1080), "SRGGB12_CSI2P", binned=False, bayer="BGGR"),
-        RawMode("1080p_bin",     (1920, 1080), "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
-        RawMode("720p",          (1276, 720),  "SRGGB12_CSI2P", binned=False, bayer="BGGR"),
-        RawMode("720p_bin",      (1280, 720),  "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
-        RawMode("480p",          (848, 480),   "SRGGB12_CSI2P", binned=False, bayer="BGGR"),
-        RawMode("480p_bin",      (852, 480),   "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
-        RawMode("640x480",       (636, 480),   "SRGGB12_CSI2P", binned=False, bayer="BGGR"),
-        RawMode("640x480_bin",   (640, 480),   "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
-        RawMode("fast_990",      (1332, 990),  "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
+        RawMode("1080p",         (1916, 1080), "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(1916, 1080)),
+        RawMode("1080p_bin",     (1920, 1080), "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(3840, 2160)),
+        RawMode("720p",          (1276, 720),  "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(1276, 720)),
+        RawMode("720p_bin",      (1280, 720),  "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(2560, 1440)),
+        RawMode("480p",          (848, 480),   "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(848, 480)),
+        RawMode("480p_bin",      (852, 480),   "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(1704, 960)),
+        RawMode("640x480",       (636, 480),   "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(636, 480)),
+        RawMode("640x480_bin",   (640, 480),   "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(1280, 960)),
+        RawMode("fast_990",      (1332, 990),  "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(4056, 1984)),
         # The 4 original stock modes (no kernel change needed) — kept last
         # so the default fallback (raw_modes[0], used on first boot / bad
         # persisted state) stays a light/fast mode rather than the heaviest
         # possible CMA allocation. "native" is the sensor's true full
         # resolution — this is what lets the UI resolution selector return
         # to native quality, not just the fast planetary crops above.
-        RawMode("native",        (4056, 3040), "SRGGB12_CSI2P", binned=False, bayer="BGGR"),
-        RawMode("native_16_9",   (4056, 2160), "SRGGB12_CSI2P", binned=False, bayer="BGGR"),
-        RawMode("2028x1520_bin", (2028, 1520), "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
-        RawMode("2028x1080_bin", (2028, 1080), "SRGGB10_CSI2P", binned=True,  bayer="BGGR"),
+        RawMode("native",        (4056, 3040), "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(4056, 3040)),
+        RawMode("native_16_9",   (4056, 2160), "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(4056, 2160)),
+        RawMode("2028x1520_bin", (2028, 1520), "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(4056, 3040)),
+        RawMode("2028x1080_bin", (2028, 1080), "SRGGB10_CSI2P", binned=True,  bayer="BGGR", analog=(4056, 2160)),
+        # free-size window, its size set by CameraController (zone_size)
+        RawMode("zone",          (1024, 768),  "SRGGB12_CSI2P", binned=False, bayer="BGGR", analog=(1024, 768)),
     ],
     raw_size=(4056, 3040),
     raw_format="SRGGB12_CSI2P",
     gain_max=16.0,
     dtoverlay="imx477",
     black_level=4096,
+    zone=SensorZone(
+        array=(4056, 3040), roi_min=(256, 128), roi_max=(4048, 3040), roi_step=(16, 4),
+        ctrl_crop=(0x0098290A, 0x0098290B), ctrl_roi=(0x0098290C, 0x0098290D),
+        clock_hz=840e6, line_clk_per_bit=840 / 1800, line_extra=500, line_min=5932, vblank=48,
+    ),
 )
 
 # Starvis 2 sensors (IMX585/IMX678/IMX662) on the Cubie A7S: drivers
