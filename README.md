@@ -15,7 +15,8 @@ directe** du VIN Allwinner et un **rendu couleur logiciel** (OpenCV, Halide).
 540p, 480p) et **IMX477** (caméra HQ, 13 modes jusqu'à 4056×3040) validés
 de bout en bout. Drivers IMX462, IMX585, IMX678 et IMX662 écrits, pas encore
 essayés sur la carte. Timelapse allsky avec vidéo MP4, débruitage sur le
-NPU et détection des traînées sur la carte.
+NPU et détection des traînées sur la carte. Mise à jour du 21 octobre :
+détection des traînées et débruitage temporel par réseaux appris, sur le NPU.
 
 ---
 
@@ -62,7 +63,8 @@ NPU et détection des traînées sur la carte.
 | Timelapse (RAW FITS, JPEG, PNG) | Oui (même code que Multicam) |
 | Live Stack, Lucky Stack (flux `/ws/raw`) | Oui |
 | Direct avant lancement (Live Stack, Lucky Stack) | Oui, avec l'étirement et les couleurs de la page ; pose et gain visibles |
-| Timelapse allsky : vidéo MP4 en fin de séquence, débruitage NPU, traînées | Oui (moteur AllskyStudio sur la carte) ; modèle de débruitage provisoire |
+| Timelapse allsky : vidéo MP4 en fin de séquence, débruitage NPU, traînées | Oui (moteur AllskyStudio sur la carte) ; StreakNet et débruiteur temporel sur le NPU (21/10) ; classement satellite / avion / météore encore par règles |
+| Rejouer une session enregistrée (traînées + vidéo), réglages vidéo (cadence, qualité, codec, traînée EMA ou rémanence) | Oui (galerie et page Timelapse) |
 | Présélection Lucky Stack sur la carte | Oui, toutes les images analysées (60 / 112 / 125 i/s) |
 | Enregistrement SER sur la carte (8 ou 16 bits, ROI) | Oui, tampon RAM vidé vers la SD (~72 Mo/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |
@@ -183,11 +185,27 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
   en Live Stack, rendu complet du stacker sur le CPU. Quand pose ou gain
   changent, l'étirement est figé pour que le changement se voie ; bouger un
   réglage d'affichage le recale.
-- **Allsky** (`minicam/allsky/`) : en fin de timelapse, la carte monte la
-  vidéo MP4 avec le moteur d'AllskyStudio (chargé sans interface), débruite
-  les images sur le NPU (DnCNN, `opt/minicam/npu/dncnn.nb`, appelé par
-  ctypes sur `libNBGlinker.so` du système, 0,42 s par image 1080p) et détecte
-  les traînées (satellites, météores) avec des vignettes.
+- **Allsky** (`minicam/allsky/`) : modèles appris dans `npu/allsky` du dépôt
+  de travail A7S, sur de vraies nuits IMX327, exécutés sur le NPU par ctypes
+  sur `libNBGlinker.so` du système (`npu.py`, tuiles au-delà de 1080p) :
+  - **Traînées** pendant la séquence : `streaks.py` avec **StreakNet**
+    (`npu/streaknet.nb`, petit U-Net, 32 ms de NPU, 100 ms par pose 1080p en
+    tout). 50 % de détection à SNR ≈ 1 par pixel (Hough : ≈ 8), au niveau du
+    filtre adapté ; 0,02–0,05 fausse détection par pose grâce à une
+    hystérésis temporelle (traînée faible gardée si elle prolonge celle de la
+    pose précédente) et au rejet des objets fixes (fils, poteaux). Hough reste
+    le secours sans modèle. Vignettes et `streaks.json` par session.
+  - **Montage** en fin de séquence : pour les FITS, **débruitage temporel**
+    (`tdenoise.py`, `npu/tdenoise.nb`, 5 poses, appris sans image propre par
+    Neighbor2Neighbor ; bruit du fond ÷ 5 ; 63 ms de NPU, 0,28 s par pose
+    1080p avec la lecture et l'écriture), traînées protégées des fantômes et
+    accentuées ×1,3, rémanence « comète » en option ; puis vidéo MP4 par le
+    moteur d'AllskyStudio (chargé sans interface), avec l'EMA en option. Les
+    séquences JPEG gardent le débruiteur DnCNN image par image (`dncnn.nb`).
+  - **Réglages vidéo** (page Timelapse) : cadence 12–60 i/s, qualité (CRF 23
+    / 18 / 14), H.264 ou H.265 10 bits, traînée (rémanence ou EMA). La galerie
+    peut **rejouer** une session (détection refaite, puis vidéo), y compris
+    une séquence enregistrée par un autre appareil.
 - **Boucle d'aperçu** : 10 i/s (la page interroge toutes les 100 ms), en
   pause quand aucun client ne demande d'image depuis 3 s.
 
@@ -209,7 +227,7 @@ app/                         application (installée dans /opt/minicam)
   opt/minicam/native/        rendu de l'aperçu en Halide (develop_gen.cpp, build.sh)
   opt/minicam/web/           interface web de Multicam (adaptée : page Système, balance des blancs)
   opt/minicam/allsky/        moteur AllskyStudio (copie de allsky_app.py)
-  opt/minicam/npu/           modèle de débruitage compilé pour le NPU
+  opt/minicam/npu/           modèles NBG pour le NPU (StreakNet, débruiteur temporel, DnCNN)
 driver/install.sh            installe tous les drivers (DKMS) et les overlays (désactivés)
 driver/imx327/               imx327_mipi + imx462_mipi + en-têtes du VIN (bsp/)
 driver/starvis2/             imx585_mipi, imx678_mipi, imx662_mipi (code commun starvis2_mipi.c)
@@ -407,9 +425,10 @@ Sur la carte, IMX327 en RAW 12 bits :
 - **IMX462, IMX585, IMX678, IMX662** : à essayer sur la carte.
 - **IMX477** : linéarité de la pose vérifiée (×¼, ×2) ; poses longues et gain
   numérique à mesurer.
-- **Débruiteur NPU** : appris sur des stacks au télescope ; à réapprendre sur
-  de vraies nuits allsky (FITS RAW + darks), puis classifieur de traînées sur
-  le NPU.
+- **Allsky** : essai sur le ciel avec la carte (modèles validés sur le NPU
+  et sur des nuits enregistrées par un Pi Zero 2 W) ; classifieur des
+  traînées (satellite / avion / météore) à apprendre ; plus de nuits (fisheye,
+  autres poses) pour réapprendre les deux modèles.
 - **Relais de guidage vers le M8S** : code de Multicam conservé, non essayé
   sur l'A7S.
 

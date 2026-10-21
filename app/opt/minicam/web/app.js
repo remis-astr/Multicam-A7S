@@ -675,20 +675,53 @@ fetch('/allsky/capabilities').then(r => r.json()).then(c => {
   if (!c.engine) for (const id of ['tl-allsky-video', 'tl-allsky-denoise']) document.getElementById(id).disabled = true;
 }).catch(() => {});
 
+// Options vidéo : mémorisées, envoyées au départ, à « Refaire la vidéo » et à « Rejouer »
+const _VIDEO_OPTS = [['tl-video-fps', 'video_fps'], ['tl-video-crf', 'video_crf'], ['tl-video-codec', 'video_codec'],
+                     ['tl-video-trail', 'trail']];
+for (const [id] of _VIDEO_OPTS) {
+  const el = document.getElementById(id);
+  try { const v = localStorage.getItem(id); if (v !== null) el.value = v; } catch {}
+  el.addEventListener('change', () => { try { localStorage.setItem(id, el.value); } catch {} });
+}
+function _videoOpts() {
+  const o = {};
+  for (const [id, key] of _VIDEO_OPTS) {
+    const v = document.getElementById(id).value;
+    if (key === 'trail') {
+      // « rem:0.85 » / « ema:0.4 » / « none »
+      const [kind, x] = v.split(':');
+      o.video_ema = kind === 'ema' ? parseFloat(x) : 1;
+      o.video_rem = kind === 'rem' ? parseFloat(x) : 0;
+    } else o[key] = key === 'video_codec' ? v : parseInt(v, 10);
+  }
+  return o;
+}
+
 const _KIND_ICON = { 'satellite': '🛰', 'météore': '☄', 'avion': '✈' };
 function _allskyLine(s) {
   const parts = [];
   if (s.has_video && s.video !== 'running' && s.video !== 'queued')
-    parts.push(`<a class="tl-video-link" href="/timelapse/sessions/${s.session_id}/video.mp4" target="_blank">▶ Vidéo</a>`);
-  else if (s.video === 'running') parts.push('Vidéo : montage en cours…');
+    parts.push(`<a class="tl-video-link" href="/timelapse/sessions/${s.session_id}/video.mp4" target="_blank">▶ Vidéo</a>` +
+      (s.video_opts ? ` (${s.video_opts.fps} i/s, ${{23: 'standard', 18: 'haute', 14: 'maximale'}[s.video_opts.crf] || 'CRF ' + s.video_opts.crf}, ${s.video_opts.codec === 'h265' ? 'H.265' : 'H.264'}` +
+       (s.video_opts.ema && s.video_opts.ema < 1 ? `, EMA α ${s.video_opts.ema}` : '') +
+       (s.video_opts.rem > 0 ? `, rémanence ${s.video_opts.rem}` : '') + ')' : ''));
+  else if (s.video === 'running') {
+    const [k, n] = (s.denoise_progress || '').split('/');
+    parts.push(k && k !== n ? `Vidéo : traitement des poses ${s.denoise_progress}…` : 'Vidéo : montage en cours…');
+  }
   else if (s.video === 'queued') parts.push('Vidéo : en attente');
   else if (s.video === 'error') parts.push('Vidéo : erreur');
   const c = s.streak_counts || {};
   const n = Object.values(c).reduce((a, b) => a + b, 0);
   if (n) parts.push(`<button class="tl-streaks-btn" data-sid="${s.session_id}">Traînées : ` +
     Object.entries(c).map(([k, v]) => `${_KIND_ICON[k] || ''}${v}`).join(' ') + '</button>');
-  if (s.frame_count > 0 && s.video !== 'running' && s.video !== 'queued')
+  const replaying = s.replay && s.replay !== 'done' && s.replay !== 'error';
+  if (replaying) parts.push(`Rejeu : traînées ${s.replay}…`);
+  else if (s.replay === 'error') parts.push('Rejeu : erreur');
+  if (s.frame_count > 0 && s.video !== 'running' && s.video !== 'queued' && !replaying) {
     parts.push(`<button class="tl-mkvideo-btn" data-sid="${s.session_id}">${s.has_video ? 'Refaire' : 'Monter'} la vidéo</button>`);
+    parts.push(`<button class="tl-replay-btn" data-sid="${s.session_id}" title="Détection des traînées refaite sur les images enregistrées (détecteur actuel), puis vidéo">Rejouer (traînées + vidéo)</button>`);
+  }
   return parts.length ? `<div class="gallery-info-meta tl-allsky">${parts.join(' &bull; ')}</div>` : '';
 }
 
@@ -712,7 +745,7 @@ async function _toggleStreaks(card, sid) {
 }
 
 elBtnTlStart.addEventListener('click', () => {
-  const msg = { cmd: 'start_timelapse', mode: elTlMode.value, end_time: elTlEndTime.value };
+  const msg = { cmd: 'start_timelapse', mode: elTlMode.value, end_time: elTlEndTime.value, ..._videoOpts() };
   const intervalS = parseFloat(elTlInterval.value) || 0;
   if (intervalS > 0) msg.interval_s = intervalS;
   for (const [id, key] of [['tl-allsky-video', 'allsky_video'],
@@ -823,6 +856,7 @@ function _modeLabel(m) {
   return m === 'isp_jpeg' ? 'JPEG' : m === 'isp_png' ? 'PNG' : m === 'raw_fits' ? 'FITS' : m;
 }
 
+let _galleryTimer = null;
 async function _loadGallery() {
   try {
     const [resp, diskResp] = await Promise.all([
@@ -878,9 +912,26 @@ async function _loadGallery() {
         btn.disabled = true;
         await fetch(`/timelapse/sessions/${btn.dataset.sid}/video`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ denoise: denoise.checked && !denoise.disabled }) });
+          body: JSON.stringify({ denoise: denoise.checked && !denoise.disabled, ..._videoOpts() }) });
         _loadGallery();
       }));
+
+    elGalleryList.querySelectorAll('.tl-replay-btn').forEach(btn =>
+      btn.addEventListener('click', async e => {
+        e.stopPropagation();
+        const denoise = document.getElementById('tl-allsky-denoise');
+        btn.disabled = true;
+        const r = await fetch(`/timelapse/sessions/${btn.dataset.sid}/replay`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ denoise: denoise.checked && !denoise.disabled, ..._videoOpts() }) });
+        if (!r.ok) alert((await r.json()).error || 'Rejeu impossible');
+        _loadGallery();
+      }));
+    // rejeu, débruitage ou montage en cours : la galerie se met à jour seule
+    clearTimeout(_galleryTimer);
+    if (sessions.some(s => (s.replay && s.replay !== 'done' && s.replay !== 'error')
+                           || s.video === 'running' || s.video === 'queued'))
+      _galleryTimer = setTimeout(_loadGallery, 3000);
 
     elGalleryList.querySelectorAll('.gallery-del').forEach(btn => {
       btn.addEventListener('click', async () => {

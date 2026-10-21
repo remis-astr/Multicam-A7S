@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import queue
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -33,14 +34,62 @@ log = logging.getLogger(__name__)
 
 ALLSKY_APP = Path(__file__).resolve().parents[3] / "allsky" / "allsky_app.py"
 NPU_MODEL = Path(__file__).resolve().parents[3] / "npu" / "dncnn.nb"
+# modèles appris dans npu/allsky du dépôt A7S (traînées, débruitage temporel RAW)
+STREAK_MODEL = Path(__file__).resolve().parents[3] / "npu" / "streaknet.nb"
+TDENOISE_MODEL = Path(__file__).resolve().parents[3] / "npu" / "tdenoise.nb"
+STREAK_ACCENT = 1.3     # traînées légèrement accentuées dans la vidéo débruitée
+# vidéo : cadence, qualité (CRF de x264/x265) et codec choisis dans la page Timelapse
+VIDEO_CODECS = {"h264": "H.264 (compatible partout)", "h265": "H.265 10 bits (meilleure qualité)"}
+VIDEO_FPS = (12, 15, 24, 25, 30, 50, 60)
+
+
+def video_opts(d: dict | None) -> dict:
+    """Options vidéo validées (valeurs inconnues -> défauts : 25 i/s, CRF 18, H.264,
+    pas de traînée). ema = α de la moyenne glissante exponentielle des images
+    linéaires (après débruitage, avant étirement) : 1 = aucune, plus petit = traînée
+    plus longue. rem = effacement par pose de la rémanence (traînée « comète »,
+    séquences FITS) : 0 = aucune ; exclusive de l'EMA."""
+    d = d or {}
+    try:
+        fps = int(d.get("video_fps", 25))
+    except (TypeError, ValueError):
+        fps = 25
+    try:
+        crf = int(d.get("video_crf", 18))
+    except (TypeError, ValueError):
+        crf = 18
+    try:
+        ema = float(d.get("video_ema", 1.0))
+    except (TypeError, ValueError):
+        ema = 1.0
+    try:
+        rem = float(d.get("video_rem", 0.0))
+    except (TypeError, ValueError):
+        rem = 0.0
+    rem = round(min(max(rem, 0.0), 0.98), 3)
+    codec = d.get("video_codec", "h264")
+    return {"fps": fps if fps in VIDEO_FPS else 25, "crf": min(max(crf, 10), 35),
+            "codec": codec if codec in VIDEO_CODECS else "h264",
+            "ema": 1.0 if rem > 0 else round(min(max(ema, 0.05), 1.0), 3), "rem": rem}
 SETTINGS = Path("/var/lib/minicam/allsky_settings.json")
 
 _CV2_BAYER_BGR = {"RGGB": cv2.COLOR_BayerBG2BGR, "BGGR": cv2.COLOR_BayerRG2BGR,
                   "GRBG": cv2.COLOR_BayerGB2BGR, "GBRG": cv2.COLOR_BayerGR2BGR}
 
 
-def npu_model_available() -> bool:
-    return NPU_MODEL.exists() and os.path.exists("/dev/vipcore")
+def npu_model_available(path: Path = NPU_MODEL) -> bool:
+    return path.exists() and os.path.exists("/dev/vipcore")
+
+
+def _streak_detector() -> StreakDetector:
+    """StreakNet sur le NPU si son modèle est installé, sinon Hough."""
+    if npu_model_available(STREAK_MODEL):
+        try:
+            from minicam.allsky.npu import NbgModel
+            return StreakDetector(model=NbgModel(str(STREAK_MODEL)))
+        except Exception:
+            log.exception("[allsky] StreakNet indisponible, détection par Hough")
+    return StreakDetector()
 
 
 def _update_info(session_dir: Path, **kv) -> None:
@@ -58,13 +107,15 @@ class NightSession:
         self.dir = session_dir
         self.bayer = bayer
         self.video = bool(options.get("allsky_video"))
-        self.denoise = bool(options.get("allsky_denoise")) and npu_model_available()
+        self.denoise = bool(options.get("allsky_denoise")) and (
+            npu_model_available() or npu_model_available(TDENOISE_MODEL))
         self.streaks = bool(options.get("allsky_streaks"))
-        self.detector = StreakDetector() if self.streaks else None
+        self.video_opts = video_opts(options)
+        self.detector = _streak_detector() if self.streaks else None
         self.found: list[dict] = []
         self._lock = threading.Lock()
         _update_info(session_dir, allsky={"video": self.video, "denoise": self.denoise,
-                                          "streaks": self.streaks})
+                                          "streaks": self.streaks}, video_opts=self.video_opts)
 
     def on_frame(self, idx: int, raw: np.ndarray | None = None, bgr: np.ndarray | None = None) -> None:
         """Image enregistrée : RAW uint16 (Bayer) ou BGR 8 bits."""
@@ -100,8 +151,71 @@ class NightSession:
             counts[s["kind"]] = counts.get(s["kind"], 0) + 1
         _update_info(self.dir, streak_counts=counts,
                      disturbed_frames=self.detector.disturbed if self.detector else 0)
+        if self.detector is not None and self.detector.model is not None:
+            self.detector.model.close()
         if self.video:
-            queue_video(self.dir, self.bayer, self.denoise)
+            queue_video(self.dir, self.bayer, self.denoise, self.video_opts)
+
+
+# --- rejeu d'une session enregistrée (détection + vidéo) --------------------
+_replay_lock = threading.Lock()
+
+
+def session_bayer(session_dir: Path, default: str) -> str:
+    """Ordre Bayer des FITS de la session (en-tête BAYERPAT), sinon `default`."""
+    f = next(iter(sorted(session_dir.glob("[0-9]*.fits"))), None)
+    if f is not None:
+        try:
+            from astropy.io import fits
+            return str(fits.getheader(f).get("BAYERPAT", default)).strip() or default
+        except Exception:
+            pass
+    return default
+
+
+def replay_session(session_dir: Path, bayer: str, denoise: bool, opts: dict | None = None) -> bool:
+    """Refait la détection des traînées d'une session enregistrée (ici ou sur un
+    autre appareil, dans l'ordre des images, avec le détecteur actuel), puis
+    monte la vidéo. Un rejeu à la fois ; False si un rejeu est déjà en cours."""
+    if not _replay_lock.acquire(blocking=False):
+        return False
+    _update_info(session_dir, replay="0/?")
+    threading.Thread(target=_replay, args=(session_dir, bayer, denoise, video_opts(opts)),
+                     name="allsky-replay", daemon=True).start()
+    return True
+
+
+def _replay(session_dir: Path, bayer: str, denoise: bool, opts: dict) -> None:
+    try:
+        os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+    except OSError:
+        pass
+    try:
+        frames = sorted((f for f in session_dir.iterdir()
+                         if f.stem.isdigit() and f.suffix.lower() in (".fits", ".jpg", ".png")),
+                        key=lambda f: int(f.stem))
+        shutil.rmtree(session_dir / "streaks", ignore_errors=True)
+        (session_dir / "streaks.json").unlink(missing_ok=True)
+        ns = NightSession(session_dir, bayer, {"allsky_streaks": True, "allsky_video": True,
+                                                "allsky_denoise": denoise,
+                                                **{f"video_{k}": v for k, v in opts.items()}})
+        for k, f in enumerate(frames, 1):
+            if f.suffix.lower() == ".fits":
+                from astropy.io import fits
+                ns.on_frame(int(f.stem), raw=fits.getdata(f).astype(np.uint16))
+            else:
+                img = cv2.imread(str(f), cv2.IMREAD_COLOR)
+                if img is not None:
+                    ns.on_frame(int(f.stem), bgr=img)
+            if k % 10 == 0 or k == len(frames):
+                _update_info(session_dir, replay=f"{k}/{len(frames)}")
+        _update_info(session_dir, replay="done")
+        ns.finish()
+    except Exception as e:
+        log.exception("[allsky] rejeu de %s", session_dir)
+        _update_info(session_dir, replay="error", replay_error=str(e)[:300])
+    finally:
+        _replay_lock.release()
 
 
 # --- montage vidéo : une file, un thread à basse priorité ------------------
@@ -110,10 +224,11 @@ _worker: threading.Thread | None = None
 _app = None
 
 
-def queue_video(session_dir: Path, bayer: str, denoise: bool) -> None:
+def queue_video(session_dir: Path, bayer: str, denoise: bool, opts: dict | None = None) -> None:
     global _worker
-    _update_info(session_dir, video="queued")
-    _jobs.put((session_dir, bayer, denoise))
+    opts = video_opts({f"video_{k}": v for k, v in opts.items()} if opts else None)
+    _update_info(session_dir, video="queued", video_opts=opts)
+    _jobs.put((session_dir, bayer, denoise, opts))
     if _worker is None or not _worker.is_alive():
         _worker = threading.Thread(target=_video_worker, name="allsky-video", daemon=True)
         _worker.start()
@@ -127,9 +242,10 @@ def _video_worker() -> None:
     except OSError:
         pass
     while True:
-        session_dir, bayer, denoise = _jobs.get()
+        session_dir, bayer, denoise, opts = _jobs.get()
         t0 = time.monotonic()
         model = None
+        tmp = None
         try:
             if _app is None:
                 _app = engine.load(str(ALLSKY_APP))
@@ -138,14 +254,37 @@ def _video_worker() -> None:
             # réglages copiés du PC (faits pour un autre capteur peut-être)
             settings["fits_pattern"] = bayer
             settings["fits_bayer"] = True
-            settings.setdefault("video_codec", "H.264 (compatible partout)")
-            if denoise:
+            settings["fps"] = opts["fps"]
+            settings["video_crf"] = opts["crf"]
+            settings["video_codec"] = VIDEO_CODECS[opts["codec"]]
+            settings["use_ema"] = opts["ema"] < 1.0
+            settings["alpha"] = opts["ema"]
+            _update_info(session_dir, video="running")
+            src = engine.frames_dir(str(session_dir))
+            fits_files = sorted(session_dir.glob("[0-9]*.fits"))
+            tdenoise = denoise and npu_model_available(TDENOISE_MODEL)
+            if fits_files and (tdenoise or opts["rem"] > 0):
+                # séquence RAW : débruitage temporel des FITS (traînées
+                # protégées et accentuées) et/ou rémanence, puis montage de ces FITS
+                from minicam.allsky.npu import NbgModel
+                from minicam.allsky.tdenoise import SequenceDenoiser
+                tmp = session_dir / ".denoised"
+                tmodel = NbgModel(str(TDENOISE_MODEL)) if tdenoise else None
+                try:
+                    def progress(k: int, n: int) -> None:
+                        if k % 20 == 0 or k == n:
+                            _update_info(session_dir, denoise_progress=f"{k}/{n}")
+                    SequenceDenoiser(tmodel, fits_files, session_dir / "streaks.json",
+                                     STREAK_ACCENT).write_all(tmp, progress, opts["rem"])
+                finally:
+                    if tmodel is not None:
+                        tmodel.close()
+                src = str(tmp)
+            elif denoise and npu_model_available():
                 from minicam.allsky.npu import NbgModel
                 model = NbgModel(str(NPU_MODEL))
-            _update_info(session_dir, video="running")
             out = session_dir / "timelapse.mp4"
-            engine.night_video(_app, engine.frames_dir(str(session_dir)), str(out),
-                               settings, denoise=model)
+            engine.night_video(_app, src, str(out), settings, denoise=model)
             _update_info(session_dir, video="done", video_s=round(time.monotonic() - t0, 1))
             log.info("[allsky] %s : vidéo en %.0f s", out, time.monotonic() - t0)
         except Exception as e:
@@ -154,3 +293,5 @@ def _video_worker() -> None:
         finally:
             if model is not None:
                 model.close()
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)

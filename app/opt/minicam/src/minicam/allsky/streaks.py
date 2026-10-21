@@ -15,6 +15,23 @@ demi-résolution), et chaque traînée est décrite pour être classée :
 
 `classify()` applique des règles simples ; les vignettes (`crop`) servent à
 constituer le jeu d'exemples étiquetés d'un futur classifieur sur le NPU.
+
+Détecteur appris (option `model`) : StreakNet, U-Net exécuté sur le NPU
+(apprentissage dans npu/allsky du dépôt A7S, sur des traînées synthétiques
+injectées dans de vraies poses). Il remplace le seuil + Hough : 7 à 15 fois
+plus sensible aux traînées faibles et apprend à ignorer arbres, fils et
+lumières. Entrées calculées ici (mêmes fonctions qu'à l'apprentissage) :
+différence courante et précédente en σ, fond, et (4 canaux) dispersion
+temporelle par pixel ; sortie : probabilité « traînée » par pixel, puis
+segments par composantes connexes. Hystérésis temporelle : un segment fort
+(probabilité 0,95, ≥ 30 px en demi-rés.) est retenu seul ; un segment faible
+(0,5, ≥ 12 px) seulement s'il prolonge un segment de la pose précédente
+(satellite faible qui traverse le champ) en s'étant déplacé. Tout segment
+qui retombe au même endroit qu'un segment des 10 poses précédentes est un
+objet fixe qui bouge sur place (fil, poteau, feuillage, bord lumineux) et
+n'est pas retenu. Mesuré le 21/10 sur les poses
+IMX327 du Pi Zero : 0,03–0,04 fausse détection par pose pour les segments
+forts. Hough reste le secours sans modèle.
 """
 from __future__ import annotations
 
@@ -24,6 +41,121 @@ from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
+
+# --- Entrées et sorties de StreakNet (communes à l'apprentissage et à la carte)
+IN_CLIP = (-8.0, 24.0)        # σ ; entrée uint8 du NPU = valeur / 0,125 + 64
+NET_ZERO, NET_STEP = 64, 0.125
+SPREAD_FRAMES = 10
+NET_STRONG = (0.95, 30)       # (seuil de probabilité, longueur min. en px demi-rés.)
+NET_WEAK = (0.5, 12)
+
+
+def median5(a, b, c, d, e) -> np.ndarray:
+    """Médiane exacte de 5 images par min/max (7× plus rapide que np.median)."""
+    f = np.maximum(np.minimum(a, b), np.minimum(c, d))
+    g = np.minimum(np.maximum(a, b), np.maximum(c, d))
+    return np.maximum(np.minimum(e, f), np.minimum(np.maximum(e, f), g))
+
+
+def background(frames: list) -> np.ndarray:
+    return median5(*frames) if len(frames) == 5 else np.median(np.stack(frames), axis=0)
+
+
+def noise_sigma(diff: np.ndarray) -> float:
+    d = diff[::4, ::4]
+    return float(np.median(np.abs(d - np.median(d))) * 1.4826 + 1e-6)
+
+
+def spread_map(grays: list) -> np.ndarray:
+    """MAD temporel par pixel des poses données (demi-rés.)."""
+    g = np.stack(grays)
+    return 1.4826 * np.median(np.abs(g - np.median(g, axis=0)), axis=0)
+
+
+def spread_feature(spread: np.ndarray) -> np.ndarray:
+    return np.clip(np.log2(spread / (np.median(spread[::4, ::4]) + 1e-6) + 1e-3), -4.0, 8.0)
+
+
+def features(diff: np.ndarray, diff_prev: np.ndarray, bg: np.ndarray,
+             spread: np.ndarray | None = None) -> np.ndarray:
+    """(3 ou 4, H, W) float32 à partir des images demi-résolution du détecteur."""
+    s = noise_sigma(diff)
+    sp = noise_sigma(diff_prev)
+    b = np.arcsinh((bg - np.median(bg[::4, ::4])) / (5 * s))
+    ch = [np.clip(diff / s, *IN_CLIP), np.clip(diff_prev / sp, *IN_CLIP), np.clip(b, *IN_CLIP)]
+    if spread is not None:
+        ch.append(spread_feature(spread))
+    return np.stack(ch).astype(np.float32)
+
+
+def pad16(x: np.ndarray) -> np.ndarray:
+    h, w = x.shape[-2:]
+    ph, pw = (-h) % 16, (-w) % 16
+    # zéros = « aucune différence » ; recopier le bord crée de fausses
+    # traînées horizontales sur les dernières lignes (jamais vu à l'apprentissage)
+    return np.pad(x, [(0, 0)] * (x.ndim - 2) + [(0, ph), (0, pw)])
+
+
+def to_u8(x: np.ndarray) -> np.ndarray:
+    return np.clip(np.round(x / NET_STEP + NET_ZERO), 0, 255).astype(np.uint8)
+
+
+def collinear(a, b, max_angle: float = 6.0, max_dist: float = 6.0) -> bool:
+    """Deux segments (x1, y1, x2, y2, …) sur la même droite."""
+    aa = math.degrees(math.atan2(a[3] - a[1], a[2] - a[0])) % 180
+    ab = math.degrees(math.atan2(b[3] - b[1], b[2] - b[0])) % 180
+    if min(abs(aa - ab), 180 - abs(aa - ab)) > max_angle:
+        return False
+    L = max(math.hypot(a[2] - a[0], a[3] - a[1]), 1e-6)
+    mx, my = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+    return abs((a[3] - a[1]) * (mx - a[0]) - (a[2] - a[0]) * (my - a[1])) / L < max_dist
+
+
+def same_place(a, b) -> bool:
+    """Même droite et presque même position (objet fixe)."""
+    if not collinear(a, b):
+        return False
+    L = max(math.hypot(a[2] - a[0], a[3] - a[1]), math.hypot(b[2] - b[0], b[3] - b[1]))
+    d = math.hypot((a[0] + a[2] - b[0] - b[2]) / 2, (a[1] + a[3] - b[1] - b[3]) / 2)
+    return d < 0.3 * L + 4
+
+
+def continues_from(p, w) -> bool:
+    """w prolonge p : même droite, déplacé le long d'elle d'une longueur de
+    traînée environ (pose suivante d'un objet qui traverse le champ)."""
+    if not collinear(p, w):
+        return False
+    L = max(math.hypot(p[2] - p[0], p[3] - p[1]), math.hypot(w[2] - w[0], w[3] - w[1]))
+    d = math.hypot((p[0] + p[2] - w[0] - w[2]) / 2, (p[1] + p[3] - w[1] - w[3]) / 2)
+    return 0.3 * L + 4 <= d <= 2.5 * L + 10
+
+
+def segments(prob: np.ndarray, thresh: float = 0.5, min_px: int = 10,
+             min_len: float = 12.0) -> list:
+    """Carte de probabilité (demi-rés.) -> segments (x1, y1, x2, y2, score)
+    en demi-résolution : composantes connexes allongées, droite par ACP."""
+    mask = (prob > thresh).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    out = []
+    for k in range(1, n):
+        if stats[k, cv2.CC_STAT_AREA] < min_px:
+            continue
+        x0, y0, w, h = (int(v) for v in stats[k, :4])
+        ys, xs = np.nonzero(lab[y0:y0 + h, x0:x0 + w] == k)
+        ys, xs = ys + y0, xs + x0
+        pts = np.stack([xs, ys], 1).astype(np.float32)
+        c = pts.mean(0)
+        _, sv, vt = np.linalg.svd(pts - c, full_matrices=False)
+        d = vt[0]
+        proj = (pts - c) @ d
+        length = float(proj.max() - proj.min())
+        width = sv[1] / math.sqrt(len(pts)) if len(sv) > 1 else 0.0
+        if length < min_len or width > 0.25 * length:
+            continue
+        p1, p2 = c + proj.min() * d, c + proj.max() * d
+        out.append((float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]),
+                    float(prob[ys, xs].mean())))
+    return out
 
 
 @dataclass
@@ -45,7 +177,9 @@ class Streak:
 class StreakDetector:
     def __init__(self, window: int = 5, k_sigma: float = 5.0, min_len: int = 40,
                  hough_thresh: int = 30, max_gap: int = 6, scale: int = 2,
-                 crop_size: int = 96, max_per_frame: int = 20) -> None:
+                 crop_size: int = 96, max_per_frame: int = 20, model=None) -> None:
+        """model : StreakNet sur le NPU (minicam.allsky.npu.NbgModel, ou tout
+        objet avec run(uint8 1×C×H×W) -> logits et in_shape) ; None = Hough."""
         self.window = window
         self.k_sigma = k_sigma
         self.min_len = min_len
@@ -57,13 +191,20 @@ class StreakDetector:
         # de pose) : rien n'est retenu, l'image est comptée « perturbée ».
         self.max_per_frame = max_per_frame
         self.disturbed = 0
-        self.history: deque[np.ndarray] = deque(maxlen=window)
+        self.model = model
+        self.channels = int(model.in_shape[1]) if model is not None else 0
+        need = max(window + 1, SPREAD_FRAMES if self.channels == 4 else 0)
+        self.history: deque[np.ndarray] = deque(maxlen=need if model is not None else window)
         self.previous: list[Streak] = []
+        self._weak_prev: list = []
+        self._seen: deque[list] = deque(maxlen=10)   # segments faibles des poses précédentes
+        self._bg_prev: np.ndarray | None = None        # fond de la pose précédente
 
     def _gray(self, img: np.ndarray) -> np.ndarray:
-        g = img.astype(np.float32)
-        if g.ndim == 3:
-            g = 0.114 * g[:, :, 0] + 0.587 * g[:, :, 1] + 0.299 * g[:, :, 2]
+        # mêmes poids 0,299 / 0,587 / 0,114 que l'apprentissage, calculés par
+        # OpenCV en entier (arrondi ≤ 0,5 ADU, très en dessous du bruit)
+        g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        g = g.astype(np.float32)
         h, w = g.shape
         return cv2.resize(g, (w // self.scale, h // self.scale), interpolation=cv2.INTER_AREA)
 
@@ -72,8 +213,16 @@ class StreakDetector:
         traînées détectées (vides tant que la fenêtre n'est pas pleine)."""
         g = self._gray(img)
         streaks: list[Streak] = []
-        if len(self.history) >= 3:
-            bg = np.median(np.stack(self.history), axis=0)
+        if self.model is not None:
+            if len(self.history) == self.history.maxlen:
+                segs, diff, mad = self._net(g)
+                if len(segs) > self.max_per_frame:
+                    self.disturbed += 1
+                    segs = []
+                for seg in segs:
+                    streaks.append(self._describe(seg, diff, mad, img))
+        elif len(self.history) >= 3:
+            bg = background(list(self.history))
             diff = g - bg
             mad = np.median(np.abs(diff[::4, ::4] - np.median(diff[::4, ::4]))) * 1.4826 + 1e-6
             binary = (diff > self.k_sigma * mad).astype(np.uint8) * 255
@@ -94,6 +243,30 @@ class StreakDetector:
             s.kind = classify(s)
         self.previous = streaks
         return streaks
+
+    def _net(self, g: np.ndarray):
+        from minicam.allsky.npu import run_tiled
+        hist = list(self.history)
+        w = self.window
+        bg = background(hist[-w:])
+        # fond de la pose précédente : celui calculé au tour d'avant
+        bgp = self._bg_prev if self._bg_prev is not None else background(hist[-w - 1:-1])
+        self._bg_prev = bg
+        diff = g - bg
+        spread = spread_map(hist[-SPREAD_FRAMES:]) if self.channels == 4 else None
+        x = to_u8(features(diff, hist[-1] - bgp, bg, spread))
+        logit = run_tiled(self.model, x, margin=64, pad_value=NET_ZERO)[0]
+        prob = 1 / (1 + np.exp(-logit))
+        strong = segments(prob, thresh=NET_STRONG[0], min_len=NET_STRONG[1])
+        weak = segments(prob, thresh=NET_WEAK[0], min_len=NET_WEAK[1])
+        kept = strong + [w for w in weak
+                         if not any(collinear(st, w) for st in strong)
+                         and any(continues_from(p, w) for p in self._weak_prev)]
+        kept = [k for k in kept if not any(same_place(p, k) for f in self._seen for p in f)]
+        self._weak_prev = weak
+        self._seen.append(weak)
+        segs = [tuple(int(round(v)) for v in s[:4]) for s in kept]
+        return segs, diff, noise_sigma(diff)
 
     def _describe(self, seg, diff, mad, img) -> Streak:
         x1, y1, x2, y2 = (int(v) for v in seg)

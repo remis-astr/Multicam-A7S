@@ -70,6 +70,9 @@ async def list_sessions() -> JSONResponse:
                 "video": info.get("video"),
                 "has_video": (d / "timelapse.mp4").exists(),
                 "streak_counts": info.get("streak_counts"),
+                "replay": info.get("replay"),
+                "video_opts": info.get("video_opts"),
+                "denoise_progress": info.get("denoise_progress"),
             })
     return JSONResponse(sessions)
 
@@ -511,7 +514,8 @@ async def session_video(sid: str) -> Response:
 
 @router.post("/timelapse/sessions/{sid}/video")
 async def session_make_video(request: Request, sid: str) -> JSONResponse:
-    """(Re)monte la vidéo d'une session terminée. Corps JSON : {"denoise": bool}."""
+    """(Re)monte la vidéo d'une session terminée. Corps JSON : {"denoise": bool,
+    "video_fps", "video_crf", "video_codec"}."""
     path = _session_dir(sid)
     if path is None:
         return JSONResponse({"error": "not found"}, status_code=404)
@@ -522,9 +526,40 @@ async def session_make_video(request: Request, sid: str) -> JSONResponse:
         body = await request.json()
     except Exception:
         body = {}
-    denoise = bool(body.get("denoise")) and night.npu_model_available()
-    night.queue_video(path, request.app.state.camera.bayer_pattern, denoise)
-    return JSONResponse({"queued": sid, "denoise": denoise})
+    denoise = bool(body.get("denoise")) and _denoise_available()
+    opts = night.video_opts(body)
+    night.queue_video(path, night.session_bayer(path, _camera_bayer(request)), denoise, opts)
+    return JSONResponse({"queued": sid, "denoise": denoise, "video": opts})
+
+
+def _denoise_available() -> bool:
+    return night.npu_model_available() or night.npu_model_available(night.TDENOISE_MODEL)
+
+
+def _camera_bayer(request: Request) -> str:
+    return getattr(request.app.state.camera, "bayer_pattern", None) or "RGGB"
+
+
+@router.post("/timelapse/sessions/{sid}/replay")
+async def session_replay(request: Request, sid: str) -> JSONResponse:
+    """Rejoue une session enregistrée : détection des traînées par le
+    détecteur actuel (StreakNet sur le NPU), puis vidéo. Corps JSON :
+    {"denoise": bool, "video_fps", "video_crf", "video_codec"}."""
+    path = _session_dir(sid)
+    if path is None:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    tl = getattr(request.app.state, "tl_session", None)
+    if getattr(request.app.state, "tl_running", False) and tl and tl.get("session_id") == sid:
+        return JSONResponse({"error": "séquence en cours"}, status_code=409)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    denoise = bool(body.get("denoise")) and _denoise_available()
+    if not night.replay_session(path, night.session_bayer(path, _camera_bayer(request)), denoise,
+                                night.video_opts(body)):
+        return JSONResponse({"error": "un rejeu est déjà en cours"}, status_code=409)
+    return JSONResponse({"replay": sid, "denoise": denoise})
 
 
 @router.get("/timelapse/sessions/{sid}/streaks")
@@ -550,6 +585,7 @@ async def session_streak_crop(sid: str, name: str) -> Response:
 
 @router.get("/allsky/capabilities")
 async def allsky_capabilities() -> JSONResponse:
-    return JSONResponse({"npu_denoise": night.npu_model_available(),
+    return JSONResponse({"npu_denoise": _denoise_available(),
+                         "streaknet": night.npu_model_available(night.STREAK_MODEL),
                          "engine": night.ALLSKY_APP.exists(),
                          "settings": night.SETTINGS.exists()})

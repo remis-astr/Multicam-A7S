@@ -45,6 +45,9 @@ class _Params(ctypes.Structure):
 _lib = None
 _lib_lock = threading.Lock()
 _users = 0
+# une exécution à la fois, tous modèles confondus (détection des traînées
+# pendant la séquence et débruitage du montage peuvent se chevaucher)
+_run_lock = threading.Lock()
 
 
 def _vip():
@@ -126,7 +129,7 @@ class NbgModel:
         sortie déquantifiée en float32, forme out_shape."""
         vip = _vip()
         x = np.ascontiguousarray(x, dtype=self.in_dtype)
-        with self._lock:
+        with self._lock, _run_lock:
             size = vip.vip_get_buffer_size(self.in_buf)
             dst = vip.vip_map_buffer(self.in_buf)
             ctypes.memmove(dst, x.ctypes.data, min(size, x.nbytes))
@@ -160,6 +163,31 @@ class NbgModel:
                 _users -= 1
                 if _users == 0:
                     vip.vip_destroy()
+
+
+def run_tiled(model, x: np.ndarray, margin: int = 64, pad_value: int | None = None) -> np.ndarray:
+    """Modèle à entrée fixe (in_shape 1×C×h×w) sur une image C×H×W quelconque
+    (uint8) -> sortie Cout×H×W float32. Image plus petite que l'entrée : une
+    passe, complétée par pad_value (None = reflet). Plus grande : tuiles
+    recouvrantes de `margin` px, seul le centre de chaque tuile est gardé."""
+    _, H, W = x.shape
+    th, tw = (int(v) for v in model.in_shape[-2:])
+    mode = {"mode": "reflect"} if pad_value is None else {"mode": "constant", "constant_values": pad_value}
+    if H <= th and W <= tw:
+        y = model.run(np.pad(x, [(0, 0), (0, th - H), (0, tw - W)], **mode)[None])
+        return np.asarray(y, np.float32).reshape(-1, th, tw)[:, :H, :W]
+    sy, sx = th - 2 * margin, tw - 2 * margin
+    xp = np.pad(x, [(0, 0), (margin, margin + th), (margin, margin + tw)], **mode)
+    out = None
+    for yc in range(0, H, sy):
+        for xc in range(0, W, sx):
+            y = np.asarray(model.run(np.ascontiguousarray(xp[None, :, yc:yc + th, xc:xc + tw])),
+                           np.float32).reshape(-1, th, tw)
+            if out is None:
+                out = np.empty((y.shape[0], H, W), np.float32)
+            h, w = min(sy, H - yc), min(sx, W - xc)
+            out[:, yc:yc + h, xc:xc + w] = y[:, margin:margin + h, margin:margin + w]
+    return out
 
 
 def denoise_residual(model: NbgModel, img: np.ndarray, margin: int = 16) -> np.ndarray:

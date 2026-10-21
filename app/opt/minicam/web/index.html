@@ -184,11 +184,51 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <input type="checkbox" id="tl-allsky-video">
         </div>
         <div class="field check">
-          <label for="tl-allsky-denoise" title="Débruitage de chaque image de la vidéo par le NPU (~0,3 s par image 1080p). Modèle provisoire, appris au télescope : à réapprendre sur de vraies nuits allsky.">Débruitage NPU de la vidéo</label>
+          <label for="tl-allsky-denoise" title="Débruitage par le NPU avant le montage. Séquences FITS : débruitage temporel sur 5 poses (bruit du fond ÷5, traînées gardées et légèrement accentuées, ~0,3 s par pose 1080p). Séquences JPEG/PNG : ancien débruiteur image par image.">Débruitage NPU de la vidéo</label>
           <input type="checkbox" id="tl-allsky-denoise">
         </div>
+        <div class="field">
+          <label for="tl-video-fps" title="Images par seconde de la vidéo (durée = nombre de poses / cadence).">Cadence vidéo</label>
+          <select id="tl-video-fps" class="value-input">
+            <option value="12">12 i/s</option><option value="15">15 i/s</option>
+            <option value="24">24 i/s</option><option value="25" selected>25 i/s</option>
+            <option value="30">30 i/s</option><option value="50">50 i/s</option>
+            <option value="60">60 i/s</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tl-video-crf" title="Qualité d'encodage (CRF). Haute : visuellement sans perte, garde les étoiles faibles et les dégradés sombres ; fichier ~2× plus gros que Standard.">Qualité vidéo</label>
+          <select id="tl-video-crf" class="value-input">
+            <option value="23">Standard</option><option value="18" selected>Haute</option>
+            <option value="14">Maximale</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tl-video-codec" title="H.265 10 bits : pas de bandes dans les dégradés sombres, encodage plus lent sur la carte, lu par les téléphones et PC récents.">Codec vidéo</label>
+          <select id="tl-video-codec" class="value-input">
+            <option value="h264" selected>H.264 (compatible partout)</option>
+            <option value="h265">H.265 10 bits (meilleurs dégradés)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tl-video-trail" title="Sillage des objets qui bougent au montage. EMA : chaque image garde une part des précédentes (fond plus lisse, objets rapides plus pâles). Rémanence (séquences FITS) : ce qui dépasse nettement le fond laisse une traînée qui s'efface, l'image courante reste à pleine luminosité (effet comète), le fond n'est pas touché.">Traînée</label>
+          <select id="tl-video-trail" class="value-input">
+            <option value="none" selected>Aucune</option>
+            <optgroup label="Rémanence (FITS)">
+              <option value="rem:0.7">Rémanence courte</option>
+              <option value="rem:0.85">Rémanence moyenne</option>
+              <option value="rem:0.93">Rémanence longue</option>
+            </optgroup>
+            <optgroup label="EMA">
+              <option value="ema:0.6">EMA légère (α 0,6)</option>
+              <option value="ema:0.4">EMA moyenne (α 0,4)</option>
+              <option value="ema:0.25">EMA forte (α 0,25)</option>
+              <option value="ema:0.15">EMA très forte (α 0,15)</option>
+            </optgroup>
+          </select>
+        </div>
         <div class="field check">
-          <label for="tl-allsky-streaks" title="Chaque image est comparée à la médiane des précédentes : satellites, météores et avions sont repérés, avec une vignette par traînée (réglages provisoires).">Détection des traînées</label>
+          <label for="tl-allsky-streaks" title="Chaque image est comparée à la médiane des précédentes et analysée par StreakNet sur le NPU (Hough sans le modèle) : satellites, météores et avions sont repérés, avec une vignette par traînée. Classement par type encore provisoire.">Détection des traînées</label>
           <input type="checkbox" id="tl-allsky-streaks">
         </div>
         <div class="button-pair">
