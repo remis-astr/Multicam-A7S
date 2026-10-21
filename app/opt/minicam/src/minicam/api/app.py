@@ -4,6 +4,7 @@ import errno
 import logging
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import AsyncGenerator
 
 from fastapi import FastAPI
@@ -87,6 +88,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # fresh process. Capped at _CMA_MAX_RETRIES per window, then the server
     # comes up without camera as before. Other errors (wrong sensor…) never
     # trigger a restart.
+    try:
+        from minicam.allsky import night
+        night.reset_interrupted(Path("/timelapse"))
+    except Exception:
+        log.exception("allsky: reset of interrupted sessions failed")
     try:
         camera.open()
     except Exception as exc:

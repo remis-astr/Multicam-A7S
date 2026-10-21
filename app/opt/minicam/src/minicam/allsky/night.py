@@ -157,6 +157,31 @@ class NightSession:
             queue_video(self.dir, self.bayer, self.denoise, self.video_opts)
 
 
+def reset_interrupted(root: Path) -> None:
+    """Au démarrage du service : rejeu ou montage resté « en cours » (service
+    redémarré pendant le travail) -> marqué interrompu, restes effacés."""
+    if not root.exists():
+        return
+    for d in root.iterdir():
+        f = d / "session_info.json"
+        if not f.exists():
+            continue
+        try:
+            info = json.loads(f.read_text())
+        except Exception:
+            continue
+        kv = {}
+        if info.get("video") in ("running", "queued"):
+            kv.update(video="error", video_error="interrompu (redémarrage du service)")
+        if info.get("replay") not in (None, "done", "error"):
+            kv.update(replay="error", replay_error="interrompu (redémarrage du service)")
+        if kv:
+            _update_info(d, **kv)
+            shutil.rmtree(d / ".denoised", ignore_errors=True)
+            (d / "timelapse.part.mp4").unlink(missing_ok=True)
+            log.info("[allsky] %s : travail interrompu par un redémarrage", d.name)
+
+
 # --- rejeu d'une session enregistrée (détection + vidéo) --------------------
 _replay_lock = threading.Lock()
 
@@ -284,7 +309,10 @@ def _video_worker() -> None:
                 from minicam.allsky.npu import NbgModel
                 model = NbgModel(str(NPU_MODEL))
             out = session_dir / "timelapse.mp4"
-            engine.night_video(_app, src, str(out), settings, denoise=model)
+            # fichier temporaire : un montage interrompu ne détruit pas la vidéo précédente
+            part = session_dir / "timelapse.part.mp4"
+            engine.night_video(_app, src, str(part), settings, denoise=model)
+            os.replace(part, out)
             _update_info(session_dir, video="done", video_s=round(time.monotonic() - t0, 1))
             log.info("[allsky] %s : vidéo en %.0f s", out, time.monotonic() - t0)
         except Exception as e:
