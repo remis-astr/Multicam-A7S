@@ -11,8 +11,11 @@ ajoutée sur le CPU à la pose non écrêtée. Bruit du fond divisé par ~5
 Traînées (streaks.json de la séquence) : dans les poses voisines, leur zone
 est remplacée par la pose centrale (sinon le réseau en laisse un fantôme
 pâle dans la pose débruitée) ; dans la pose centrale, la traînée reprend sa
-valeur d'origine, légèrement lissée, multipliée par `accent` (1 = telle
-quelle, > 1 = accentuée).
+valeur d'origine légèrement lissée, sur un trait fin (largeur de la PSF,
+prolongé un peu au-delà des extrémités détectées, uniforme sur sa longueur),
+et seul son excès positif est multiplié par `accent` (1 = telle quelle,
+> 1 = accentuée) : un masque large et flou accentuait le milieu plus que les
+bouts et remettait du bruit autour (traînée en « soucoupe »).
 
 Rémanence (option du montage, `Remanence`) : sur les poses linéaires (après
 débruitage s'il y en a un), ce qui dépasse nettement le fond laisse une
@@ -55,15 +58,25 @@ def unpack(p: np.ndarray, black: float) -> np.ndarray:
 
 
 def streak_masks(streaks_json: Path, shape: tuple) -> dict:
-    """{indice de pose: masque float32 (plans) des traînées, bords adoucis}."""
-    out: dict = {}
+    """{indice de pose: (masque large, masque du trait)} en float32 (plans).
+    Large : zone remplacée dans les poses voisines (anti-fantôme). Trait :
+    largeur de la PSF, prolongé de 4 px à chaque bout, plateau uniforme."""
+    wide: dict = {}
+    core: dict = {}
     if not streaks_json.exists():
-        return out
+        return {}
     for s in json.loads(streaks_json.read_text()):
-        m = out.setdefault(int(s["frame"]), np.zeros(shape, np.uint8))
-        cv2.line(m, (round(s["x1"] / 2), round(s["y1"] / 2)), (round(s["x2"] / 2), round(s["y2"] / 2)), 1, 5)
-    return {k: cv2.GaussianBlur(cv2.dilate(m, np.ones((3, 3), np.uint8)).astype(np.float32), (0, 0), 1.5)
-            for k, m in out.items()}
+        k = int(s["frame"])
+        x1, y1, x2, y2 = (s[c] / 2 for c in ("x1", "y1", "x2", "y2"))
+        cv2.line(wide.setdefault(k, np.zeros(shape, np.uint8)),
+                 (round(x1), round(y1)), (round(x2), round(y2)), 1, 5)
+        L = max(math.hypot(x2 - x1, y2 - y1), 1e-6)
+        ux, uy = (x2 - x1) / L * 4, (y2 - y1) / L * 4
+        cv2.line(core.setdefault(k, np.zeros(shape, np.uint8)),
+                 (round(x1 - ux), round(y1 - uy)), (round(x2 + ux), round(y2 + uy)), 1, 3)
+    return {k: (cv2.GaussianBlur(cv2.dilate(m, np.ones((3, 3), np.uint8)).astype(np.float32), (0, 0), 1.5),
+                cv2.GaussianBlur(core[k].astype(np.float32), (0, 0), 0.7))
+            for k, m in wide.items()}
 
 
 class Remanence:
@@ -132,7 +145,7 @@ class SequenceDenoiser:
         stack = []
         for j in ks:
             p = self._norm(j)
-            m = self.masks.get(self.idx[j]) if j != k else None
+            m = self.masks.get(self.idx[j], (None,))[0] if j != k else None
             if m is not None:
                 p = p * (1 - m) + centre * m
             stack.append(p)
@@ -143,8 +156,9 @@ class SequenceDenoiser:
         out = centre + corr
         m = self.masks.get(self.idx[k])
         if m is not None:
+            core = m[1]
             res = np.stack([cv2.GaussianBlur(r, (0, 0), 0.8) for r in centre - out])
-            out = out + m * self.accent * res
+            out = out + core * (res + (self.accent - 1) * np.maximum(res, 0))
         return unpack(out * self.sigma, self.black)
 
     def write_all(self, out_dir: Path, progress=None, remanence: float = 0.0) -> list[Path]:
