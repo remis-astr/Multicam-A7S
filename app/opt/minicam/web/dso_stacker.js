@@ -607,6 +607,91 @@ const MHC = {
 };
 
 /**
+ * Bruit d'une pose pour les 4 cases de la cellule Bayer (y, x) = 00, 01, 10,
+ * 11, en unités 0–1 : MAD de l'écart de chaque pixel à la moyenne de ses 4
+ * voisins de même couleur (÷ √1,25), insensible au fond et aux étoiles (même
+ * estimateur que minicam/stackdn.py noise_sigma). Échantillonné une ligne
+ * sur deux du plan.
+ */
+function bayerCellNoise(raw, w, h) {
+    const out = [];
+    for (const [oy, ox] of [[0, 0], [0, 1], [1, 0], [1, 1]]) {
+        const v = [];
+        for (let y = oy + 2; y < h - 2; y += 4) {
+            const r = y * w;
+            for (let x = ox + 2; x < w - 2; x += 2) {
+                const p = r + x;
+                v.push(raw[p] - (raw[p - 2] + raw[p + 2] + raw[p - 2 * w] + raw[p + 2 * w]) / 4);
+            }
+        }
+        const a = Float32Array.from(v).sort(), med = a[a.length >> 1];
+        for (let i = 0; i < a.length; i++) a[i] = Math.abs(a[i] - med);
+        a.sort();
+        out.push(1.4826 * a[a.length >> 1] / Math.sqrt(1.25) / 65535);
+    }
+    return out;
+}
+
+/**
+ * Interpolation Malvar-He-Cutler d'une mosaïque m (w×h) : valeur du canal c
+ * au pixel p = y·w + x de couleur native nat ; inner = à 2 px ou plus du
+ * bord. Linéaire en m : sert aussi à passer une correction faite sur la
+ * mosaïque (débruitage) en RVB (mosaicCorrection).
+ */
+function mhcInterp(m, w, h, cmap) {
+    const at = (x, y) => {
+        // miroir de pas pair aux bords : même couleur Bayer
+        if (x < 0) x = -x; else if (x >= w) x = 2 * (w - 1) - x;
+        if (y < 0) y = -y; else if (y >= h) y = 2 * (h - 1) - y;
+        return m[y * w + x];
+    };
+    const conv = (k, x, y) => { let s = 0; for (const [dx, dy, v] of k) s += v * at(x + dx, y + dy); return s / 8; };
+    // Mêmes noyaux MHC déroulés, en indices directs : à 2 px ou plus du bord
+    // aucun miroir n'est nécessaire. conv() générique (une closure et un test
+    // de bord par échantillon) prenait ~15 s par aperçu en 4056×2160 et
+    // espaçait les aperçus du Live Stack de plus de 30 s.
+    const w2 = 2 * w;
+    const gI = (p) => (4 * m[p] + 2 * (m[p - 1] + m[p + 1] + m[p - w] + m[p + w])
+                       - (m[p - 2] + m[p + 2] + m[p - w2] + m[p + w2])) / 8;
+    const rowI = (p) => (5 * m[p] + 4 * (m[p - 1] + m[p + 1]) - (m[p - 2] + m[p + 2])
+                         - (m[p + w + 1] + m[p + w - 1] + m[p - w + 1] + m[p - w - 1])
+                         + 0.5 * (m[p + w2] + m[p - w2])) / 8;
+    const colI = (p) => (5 * m[p] + 4 * (m[p + w] + m[p - w]) - (m[p + w2] + m[p - w2])
+                         - (m[p + w + 1] + m[p + w - 1] + m[p - w + 1] + m[p - w - 1])
+                         + 0.5 * (m[p + 2] + m[p - 2])) / 8;
+    const diagI = (p) => (6 * m[p] + 2 * (m[p + w + 1] + m[p + w - 1] + m[p - w + 1] + m[p - w - 1])
+                          - 1.5 * (m[p + 2] + m[p - 2] + m[p + w2] + m[p - w2])) / 8;
+    return (p, x, y, c, nat, inner) => {
+        if (c === nat) return m[p];
+        if (c === 1) return inner ? gI(p) : conv(MHC.g, x, y);            // G en R/B
+        if (nat === 1) {
+            const row = colorAt(cmap, x + 1, y) === c;
+            return inner ? (row ? rowI(p) : colI(p)) : conv(row ? MHC.row : MHC.col, x, y);
+        }
+        return inner ? diagI(p) : conv(MHC.diag, x, y);                     // R en B, B en R
+    };
+}
+
+/**
+ * Correction RVB (RGBA float32, alpha 0) d'une correction delta faite sur la
+ * mosaïque empilée (snapshot({ mosaic: true }).mosaic) : à ajouter à
+ * snapshot().data. Canal natif : delta ; autres : interpolation MHC de delta
+ * (le rendu est linéaire en la mosaïque là où le drizzle ne couvre pas).
+ */
+export function mosaicCorrection(delta, w, h, bayer) {
+    const cmap = bayerCode(bayer), interp = mhcInterp(delta, w, h, cmap);
+    const out = new Float32Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+        const innerY = y >= 2 && y < h - 2;
+        for (let x = 0; x < w; x++) {
+            const p = y * w + x, nat = colorAt(cmap, x, y), inner = innerY && x >= 2 && x < w - 2;
+            for (let c = 0; c < 3; c++) out[4 * p + c] = interp(p, x, y, c, nat, inner);
+        }
+    }
+    return out;
+}
+
+/**
  * Image RGBA finale depuis les accumulateurs du drizzle (somme pondérée et
  * poids par canal). Un canal bien couvert en un pixel garde la valeur du
  * drizzle ; un canal peu ou pas couvert (sans dithering, chaque pixel de
@@ -632,28 +717,7 @@ function demosaicBlend(acc, w, h, cmap, wTyp) {
         }
         mos[p] = b > 0 ? a / b : 0;
     }
-    const at = (x, y) => {
-        // miroir de pas pair aux bords : même couleur Bayer
-        if (x < 0) x = -x; else if (x >= w) x = 2 * (w - 1) - x;
-        if (y < 0) y = -y; else if (y >= h) y = 2 * (h - 1) - y;
-        return mos[y * w + x];
-    };
-    const conv = (k, x, y) => { let s = 0; for (const [dx, dy, v] of k) s += v * at(x + dx, y + dy); return s / 8; };
-    // Mêmes noyaux MHC déroulés, en indices directs : à 2 px ou plus du bord
-    // aucun miroir n'est nécessaire. conv() générique (une closure et un test
-    // de bord par échantillon) prenait ~15 s par aperçu en 4056×2160 et
-    // espaçait les aperçus du Live Stack de plus de 30 s.
-    const m = mos, w2 = 2 * w;
-    const gI = (p) => (4 * m[p] + 2 * (m[p - 1] + m[p + 1] + m[p - w] + m[p + w])
-                       - (m[p - 2] + m[p + 2] + m[p - w2] + m[p + w2])) / 8;
-    const rowI = (p) => (5 * m[p] + 4 * (m[p - 1] + m[p + 1]) - (m[p - 2] + m[p + 2])
-                         - (m[p + w + 1] + m[p + w - 1] + m[p - w + 1] + m[p - w - 1])
-                         + 0.5 * (m[p + w2] + m[p - w2])) / 8;
-    const colI = (p) => (5 * m[p] + 4 * (m[p + w] + m[p - w]) - (m[p + w2] + m[p - w2])
-                         - (m[p + w + 1] + m[p + w - 1] + m[p - w + 1] + m[p - w - 1])
-                         + 0.5 * (m[p + 2] + m[p - 2])) / 8;
-    const diagI = (p) => (6 * m[p] + 2 * (m[p + w + 1] + m[p + w - 1] + m[p - w + 1] + m[p - w - 1])
-                          - 1.5 * (m[p + 2] + m[p - 2] + m[p + w2] + m[p - w2])) / 8;
+    const interp = mhcInterp(mos, w, h, cmap);
     const w0 = wTyp.map((v) => 0.05 * v);
     const out = new Float32Array(n * 4);
     for (let y = 0; y < h; y++) {
@@ -663,13 +727,7 @@ function demosaicBlend(acc, w, h, cmap, wTyp) {
             const inner = innerY && x >= 2 && x < w - 2;
             for (let c = 0; c < 3; c++) {
                 const wc = acc[6 * p + 3 + c];
-                let f;
-                if (c === nat) f = mos[p];
-                else if (c === 1) f = inner ? gI(p) : conv(MHC.g, x, y);  // G en R/B
-                else if (nat === 1) {
-                    const row = colorAt(cmap, x + 1, y) === c;
-                    f = inner ? (row ? rowI(p) : colI(p)) : conv(row ? MHC.row : MHC.col, x, y);
-                } else f = inner ? diagI(p) : conv(MHC.diag, x, y);      // R en B, B en R
+                const f = interp(p, x, y, c, nat, inner);
                 out[4 * p + c] = wc > 0 ? (acc[6 * p + c] + w0[c] * f) / (wc + w0[c]) : f;
             }
             // couverture = canal le mieux couvert : sans dérive entre les
@@ -680,7 +738,7 @@ function demosaicBlend(acc, w, h, cmap, wTyp) {
                                                   acc[6 * p + 5] / wTyp[2]));
         }
     }
-    return out;
+    return { out, mos };
 }
 
 /**
@@ -776,6 +834,7 @@ export class DsoStacker {
         this.prior = null;
         this.count = 0;
         this.sigmaRaw = null;     // bruit d'un pixel brut (ADU) pour les pixels chauds
+        this.noise1 = null;       // bruit d'une pose par case de la cellule Bayer (0–1), débruiteur NPU
         this.rowHist = [];        // par plan : décalages de ligne cumulés (part fixe due à la scène)
         this.candidates = [];     // premières images, pour choisir la référence
         this.hfrSeen = [];        // HFR des images mesurées (tri qualité)
@@ -931,6 +990,7 @@ export class DsoStacker {
             }
             planes.push(pl);
         }
+        if (isBayer && !this.noise1) this.noise1 = bayerCellNoise(planes[0], w, h);
         timing.banding = performance.now() - t; t = performance.now();
         const detPlane = this._detectionPlane(planes);
 
@@ -1130,8 +1190,11 @@ export class DsoStacker {
      * Stack courant (RGBA float32, unités 0–1 du capteur noir soustrait,
      * photométrie de la référence) ; canal sans échantillon comblé par ses
      * voisins ; alpha = couverture relative (0 = jamais couvert).
+     * mosaic : joint aussi la mosaïque empilée (Bayer, w×h, valeur du canal
+     * natif de chaque pixel : entrée du débruiteur NPU) et noise1, bruit
+     * d'une pose par case de la cellule (bayerCellNoise).
      */
-    async snapshot() {
+    async snapshot({ mosaic = false } = {}) {
         const n = this.w * this.h, { w, h } = this;
         let acc;
         if (this.gpu) {
@@ -1155,9 +1218,12 @@ export class DsoStacker {
             for (let i = 0; i < n; i += 97) if (acc[6 * i + 3 + c] > 0) v.push(acc[6 * i + 3 + c]);
             return median(v) || 1;
         });
-        const out = this.layout === 'bayer' ? demosaicBlend(acc, w, h, this.cmap, wTyp)
-                                            : planesBlend(acc, w, h, this.layout === 'mono');
-        return { data: out, width: w, height: h, count: this.count };
+        if (this.layout === 'bayer') {
+            const { out, mos } = demosaicBlend(acc, w, h, this.cmap, wTyp);
+            return { data: out, width: w, height: h, count: this.count, bayer: this.bayer,
+                     ...(mosaic ? { mosaic: mos, noise1: this.noise1 } : {}) };
+        }
+        return { data: planesBlend(acc, w, h, this.layout === 'mono'), width: w, height: h, count: this.count };
     }
 
     destroy() {

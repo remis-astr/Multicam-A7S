@@ -5,6 +5,7 @@ import { autoStretchParams, autoStretchRender, removeGreen8, localContrast8, str
          localContrastLum, composeRender, AUTO_STRETCH_DEFAULTS } from './auto_stretch.js';
 import { hdrCompress, fxHeavy, FX_DEFAULTS } from './render_fx.js';
 import { applyDeconv } from './deconv.js';
+import { mosaicCorrection } from './dso_stacker.js';
 
 // Bayer pattern string → integer (OpenCV inverted naming : BG=RGGB, RG=BGGR, ...)
 const BAYER_INT = { RGGB: 0, BGGR: 1, GRBG: 2, GBRG: 3 };
@@ -599,6 +600,12 @@ export class StreamingStacker extends EventTarget {
         this._finished         = false;
         this._lastSnap         = null;   // dernier snapshot du stack, re-rendu sans le GPU
         this._renderPending    = false;
+        // Débruitage NPU de l'empilement affiché (alignement étoiles, Bayer) :
+        // correction RVB liée à un snapshot, ajoutée au rendu seulement
+        this._npuOn            = false;
+        this._npuDn            = null;   // { src: snapshot, corr: RGBA float32 }
+        this._npuBusy          = false;
+        this.npuInfo           = null;   // { ms, sigma, transferMs } | { error }
 
         // Workers (créés dans start())
         this._analyzeWorker = null;
@@ -722,6 +729,7 @@ export class StreamingStacker extends EventTarget {
         this._exposureHist    = [];
         this._lastSnap        = null;
         this._deconv          = null;   // déconvolution liée à l'ancien stack
+        this._npuDn           = null;
         this._autoState       = {};
         this.lastAutoStretch  = null;
         this._finished        = false;
@@ -817,6 +825,60 @@ export class StreamingStacker extends EventTarget {
         this._deconvWorker = null;
         this._deconvReject?.(new Error('annulée'));
         this._deconvReject = null;
+    }
+
+    /**
+     * Débruitage de l'empilement affiché par le NPU de la carte (route
+     * /npu/stackdn, minicam/stackdn.py) : le dernier snapshot est envoyé
+     * sous forme de mosaïque, la correction revient et s'ajoute au rendu ;
+     * chaque nouvel aperçu est redébruité (un envoi à la fois, le plus
+     * récent d'abord). Le FITS reste brut. Événement 'npu' à chaque
+     * changement d'état (npuState, npuInfo).
+     */
+    setNpuDenoise(on) {
+        this._npuOn = !!on;
+        if (this._npuOn && this._lastSnap?.mosaic) this._runNpu(this._lastSnap);
+        else if (this._npuOn && this._stackWorker && this._initialized) this._updatePreview();   // snapshot avec mosaïque
+        this._scheduleRender();
+        this.dispatchEvent(new CustomEvent('npu'));
+    }
+
+    /** 'off' | 'unavailable' (pas de mosaïque : RGB, mono) | 'busy' | 'ready' | 'stale' | 'error'. */
+    get npuState() {
+        if (!this._npuOn) return 'off';
+        if (this.npuInfo?.error) return 'error';
+        if (this._lastSnap?.npuAsked && !this._lastSnap.mosaic) return 'unavailable';
+        if (this._npuBusy) return 'busy';
+        return this._npuDn && this._npuDn.src === this._lastSnap ? 'ready' : 'stale';
+    }
+
+    async _runNpu(snap) {
+        if (this._npuBusy) return;            // repris à la fin de l'envoi en cours
+        this._npuBusy = true;
+        this.dispatchEvent(new CustomEvent('npu'));
+        try {
+            const { width: w, height: h, mosaic, noise1, bayer, count } = snap;
+            const sigma = noise1?.length === 4 && count > 0
+                ? `&sigma=${noise1.map((v) => (v / Math.sqrt(count)).toPrecision(6)).join(',')}` : '';
+            const t0 = performance.now();
+            const r = await fetch(`/npu/stackdn?w=${w}&h=${h}&bayer=${bayer}${sigma}`, {
+                method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: mosaic });
+            if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
+            const delta = new Float32Array(await r.arrayBuffer());
+            const info = JSON.parse(r.headers.get('X-Stackdn-Info') ?? '{}');
+            this._npuDn = { src: snap, corr: mosaicCorrection(delta, w, h, bayer) };
+            this.npuInfo = { ...info, totalMs: Math.round(performance.now() - t0) };
+            if (this._lastSnap === snap) this._scheduleRender();
+        } catch (e) {
+            this.npuInfo = { error: e.message };
+            console.warn('[Stacker] débruitage NPU :', e.message);
+        } finally {
+            this._npuBusy = false;
+            this.dispatchEvent(new CustomEvent('npu'));
+        }
+        // un aperçu plus récent est arrivé pendant l'envoi
+        const last = this._lastSnap;
+        if (this._npuOn && !this.npuInfo?.error && last?.mosaic && last !== snap) this._runNpu(last);
     }
 
     /** Affichage de la déconvolution : { enabled, antiRing, noiseK, starFrac } (sans recalcul). */
@@ -1530,11 +1592,15 @@ export class StreamingStacker extends EventTarget {
                 }
             };
             wk.addEventListener('message', handler);
-            wk.postMessage({ type: 'get-stack-snapshot' });
+            wk.postMessage({ type: 'get-stack-snapshot', mosaic: this._npuOn });
         });
         if (!snap?.float32Buffer) return;
-        this._lastSnap = { data: new Float32Array(snap.float32Buffer), width: snap.width, height: snap.height };
+        this._lastSnap = { data: new Float32Array(snap.float32Buffer), width: snap.width, height: snap.height,
+                           npuAsked: this._npuOn,
+                           ...(snap.mosaicBuffer ? { mosaic: new Float32Array(snap.mosaicBuffer), noise1: snap.noise1,
+                                                     bayer: snap.bayer, count: snap.count } : {}) };
         this._render();
+        if (this._npuOn && this._lastSnap.mosaic) this._runNpu(this._lastSnap);
     }
 
     /**
@@ -1589,8 +1655,13 @@ export class StreamingStacker extends EventTarget {
         const awbGains = this._awbEnabled ? computeAWBGains(snap.data, w, h, this._blackLevel) : null;
         const post = this._postActive;
         const dc = this._deconvOpts;
-        const base = dc?.enabled && this._deconv?.src === snap
+        let base = dc?.enabled && this._deconv?.src === snap
             ? applyDeconv(snap.data, w, h, this._deconv.d, dc) : snap.data;
+        if (this._npuOn && this._npuDn?.src === snap) {
+            const c = this._npuDn.corr, b = new Float32Array(base);
+            for (let i = 0; i < b.length; i++) b[i] += c[i];      // alpha : correction nulle
+            base = b;
+        }
         const sharpened = post ? applyWavelets(base, w, h, this._wavelets, this._waveletDenoise)
                                : base;
         if (this._stretchMode === 'auto') {

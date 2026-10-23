@@ -290,6 +290,13 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
         <div id="fx-status" class="note">Aucune finition active.</div>
 
+        <div class="group-title">Débruitage NPU</div>
+        <div class="field check">
+          <label for="npu-on" title="Débruite le stack affiché sur le NPU de la carte (réseau appris sur des séances au télescope, capteurs couleur en RAW) : bruit du fond divisé par 1,5 à 2,5, flux et couleur des étoiles gardés. Recalculé à chaque aperçu ; le FITS reste brut">Débruiter le stack affiché</label>
+          <input type="checkbox" id="npu-on">
+        </div>
+        <div id="npu-status" class="note">Désactivé.</div>
+
         <div class="group-title">Déconvolution</div>
         <div class="field check">
           <label for="deconv-on" title="Affiche le stack déconvolué (une fois calculé) ; décoché = stack brut. Les trois derniers réglages agissent sans recalcul">Appliquer</label>
@@ -567,6 +574,31 @@ new ResizeObserver(drawQuality).observe(elQPlot);
 const elObjSat = document.getElementById('obj-sat'), elObjThr = document.getElementById('obj-thr');
 const elDeconvOn = document.getElementById('deconv-on'), btnDeconv = document.getElementById('btn-deconv');
 const elDeconvStatus = document.getElementById('deconv-status');
+// Débruitage NPU de l'empilement affiché (route /npu/stackdn de la carte)
+const elNpuOn = document.getElementById('npu-on'), elNpuStatus = document.getElementById('npu-status');
+try { elNpuOn.checked = localStorage.getItem('live.npuOn') === '1'; } catch {}
+let npuAvailable = null;
+fetch('/npu/stackdn').then((r) => r.json()).then((j) => { npuAvailable = !!j.available; showNpuState(); })
+    .catch(() => { npuAvailable = false; showNpuState(); });
+function showNpuState() {
+    elNpuOn.disabled = npuAvailable === false;
+    if (npuAvailable === false) { elNpuStatus.textContent = 'Modèle absent de la carte (opt/minicam/npu/stackdn.nb).'; return; }
+    const v = view(), st = v?.npuState ?? (elNpuOn.checked ? 'stale' : 'off'), i = v?.npuInfo;
+    elNpuStatus.textContent = {
+        off: 'Désactivé.',
+        unavailable: 'Seulement pour un capteur couleur en RAW (mosaïque Bayer).',
+        busy: 'Débruitage en cours sur le NPU…',
+        stale: 'En attente du prochain aperçu.',
+        error: `Erreur : ${i?.error ?? '?'}`,
+        ready: i?.ms ? `Débruité : NPU ${i.ms.npu} ms, CPU carte ${i.ms.cpu_avant + i.ms.cpu_apres} ms, `
+                       + `total ${(i.totalMs / 1000).toFixed(1)} s (transfert compris).` : 'Débruité.',
+    }[st] ?? st;
+}
+elNpuOn.addEventListener('change', () => {
+    try { localStorage.setItem('live.npuOn', elNpuOn.checked ? '1' : '0'); } catch {}
+    view()?.setNpuDenoise(elNpuOn.checked);
+    showNpuState();
+});
 const dcEl = Object.fromEntries(['iter', 'psf', 'ring', 'noise', 'stars']
     .map((k) => [k, document.getElementById('deconv-' + k)]));
 const keep = (el, key) => {
@@ -1002,6 +1034,8 @@ btnStart.addEventListener('click', async () => {
 
     stacker.setObjectSaturation(objSatOpts());
     stacker.setDeconvDisplay(deconvDisplay());
+    stacker.setNpuDenoise(elNpuOn.checked && npuAvailable !== false);
+    stacker.addEventListener('npu', showNpuState);
     deconvInfo = null;
     showDeconvState();
     stacker.addEventListener('preview', () => {
