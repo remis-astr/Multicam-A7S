@@ -672,7 +672,12 @@ function demosaicBlend(acc, w, h, cmap, wTyp) {
                 } else f = inner ? diagI(p) : conv(MHC.diag, x, y);      // R en B, B en R
                 out[4 * p + c] = wc > 0 ? (acc[6 * p + c] + w0[c] * f) / (wc + w0[c]) : f;
             }
-            out[4 * p + 3] = Math.min(1, acc[6 * p + 4] / wTyp[1]);
+            // couverture = canal le mieux couvert : sans dérive entre les
+            // images, le vert n'est déposé qu'aux sites G (le poids du seul
+            // vert laissait les sites R et B à 0, peints en noir — damier —
+            // par l'étirement auto, qui traite alpha 0 comme jamais couvert)
+            out[4 * p + 3] = Math.min(1, Math.max(acc[6 * p + 3] / wTyp[0], acc[6 * p + 4] / wTyp[1],
+                                                  acc[6 * p + 5] / wTyp[2]));
         }
     }
     return out;
