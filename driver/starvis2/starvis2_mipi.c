@@ -18,7 +18,8 @@
  *    INCK table, HMAX per link rate (4-lane table x2 on 2 lanes), window
  *    cropping registers (imx585.c), 500 ms power-on delay.
  *
- * Output: MEDIA_BUS_FMT_SRGGB12_1X12 (Will's unflipped RGGB), 2 data lanes.
+ * Output: MEDIA_BUS_FMT_SRGGB12_1X12 (Will's unflipped RGGB), 2 data lanes (4 with
+ * the "lanes" parameter).
  *
  * Exposure: same unit as every A7S driver, lines of 29.63 us in Q4 (16 = one
  * line of HMAX 4400 at 148.5 MHz, the IMX327's 445.5 Mbit/s line). Converted
@@ -206,6 +207,7 @@ module_param(inck, uint, 0444);
 MODULE_PARM_DESC(inck, "Module oscillator in Hz: 24000000 (StarlightEye and Soho Enterprise IMX585 modules, default), 27000000, 37125000, 72000000, 74250000");
 
 static uint link_mbps = 891;	/* set through link_ops, after the mode table */
+static uint lanes = 2;		/* idem: 2 or 4 MIPI data lanes */
 
 /*
  * Conversion gain (FDG_SEL0). V4L2_CID_GAIN is the effective gain, LCG
@@ -383,12 +385,12 @@ static unsigned int sv2_win_width(const struct sv2_mode *m)
 	return min_t(unsigned int, ALIGN(m->width, 16), SV2_ACTIVE_W);
 }
 
-/* Minimum HMAX of a mode: the full-width 2-lane value (4-lane table x2),
- * scaled to the transmitted width, never below the readout limit. */
+/* Minimum HMAX of a mode: the full-width value (4-lane table, x2 on 2
+ * lanes), scaled to the transmitted width, never below the readout limit. */
 static unsigned int sv2_mode_hmax(const struct sv2_mode *m)
 {
 	static const unsigned int hmax_4l[] = SV2_HMAX_4L;
-	unsigned int full = hmax_4l[sv2_rate_index()] * 2;
+	unsigned int full = hmax_4l[sv2_rate_index()] * (lanes == 4 ? 1 : 2);
 	unsigned int h;
 
 	/*
@@ -430,6 +432,7 @@ static void sv2_update_timing(void)
 	int i;
 
 	link_mbps = mbps[sv2_rate_index()];
+	lanes = lanes == 4 ? 4 : 2;
 	for (i = 0; i < N_WIN_SIZES; i++) {
 		struct sensor_win_size *w = &sensor_win_sizes[i];
 		const struct sv2_mode *m = &sv2_modes[i];
@@ -461,6 +464,8 @@ static const struct kernel_param_ops sv2_timing_ops = {
 };
 module_param_cb(link_mbps, &sv2_timing_ops, &link_mbps, 0664);
 MODULE_PARM_DESC(link_mbps, "MIPI rate per lane: 891 (default, validated on the A733 with the IMX327), 1188, 1440; change only while not streaming");
+module_param_cb(lanes, &sv2_timing_ops, &lanes, 0664);
+MODULE_PARM_DESC(lanes, "MIPI data lanes: 2 (default) or 4 (the A7S connector and the A733 mipi1 port have 4; the 22-pin cable must carry D2/D3); change only while not streaming");
 module_param_cb(vmargin, &sv2_timing_ops, &vmargin, 0664);
 MODULE_PARM_DESC(vmargin, "Crop modes: VMAX = height + vmargin (default: the full frame's blanking)");
 module_param_cb(hmax_min, &sv2_timing_ops, &hmax_min, 0664);
@@ -887,7 +892,7 @@ static int sensor_reg_init(struct sensor_info *info)
 	ret = sensor_write(sd, SV2_INCK_SEL, inck_sel);
 	ret |= sv2_write16(sd, SV2_BLKLEVEL, black_level);
 	ret |= sensor_write(sd, SV2_DATARATE_SEL, datarate[sv2_rate_index()]);
-	ret |= sensor_write(sd, SV2_LANEMODE, 0x01);		/* 2 lanes */
+	ret |= sensor_write(sd, SV2_LANEMODE, lanes == 4 ? 0x03 : 0x01);
 	/* internal sync leader: XVS/XHS outputs (Will's SYNC_INT_LEADER) */
 	ret |= sensor_write(sd, SV2_EXTMODE, 0x00);
 	ret |= sensor_write(sd, SV2_XXS_DRV, 0x00);
@@ -924,9 +929,9 @@ static int sensor_reg_init(struct sensor_info *info)
 	sensor_write(sd, SV2_STANDBY, 0x00);
 	msleep(25);	/* Will's STREAM_DELAY */
 
-	sensor_print("s_fmt %ux%u%s%s%s, hmax %u, vmax %u, %u Mbit/s, inck %u, window %u,%u\n",
+	sensor_print("s_fmt %ux%u%s%s%s, hmax %u, vmax %u, %u lanes x %u Mbit/s, inck %u, window %u,%u\n",
 		     wsize->width, wsize->height, m->binned ? " binned" : "",
-		     m->roi ? " roi" : "", sv2_hdr ? " clear-hdr" : "", sv2_hmax, sv2_vts, link_mbps, inck,
+		     m->roi ? " roi" : "", sv2_hdr ? " clear-hdr" : "", sv2_hmax, sv2_vts, lanes, link_mbps, inck,
 		     sv2_hst(m), sv2_vst(m));
 	return 0;
 }
@@ -949,7 +954,8 @@ static int sensor_g_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 				struct v4l2_mbus_config *cfg)
 {
 	cfg->type = V4L2_MBUS_CSI2_DPHY;
-	cfg->bus.mipi_csi2.num_data_lanes = 0 | V4L2_MBUS_CSI2_2_LANE | V4L2_MBUS_CSI2_CHANNEL_0;
+	cfg->bus.mipi_csi2.num_data_lanes = (lanes == 4 ? V4L2_MBUS_CSI2_4_LANE : V4L2_MBUS_CSI2_2_LANE) |
+					    V4L2_MBUS_CSI2_CHANNEL_0;
 	return 0;
 }
 

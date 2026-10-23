@@ -19,6 +19,8 @@ install -m 440 system/minicam.sudoers /etc/sudoers.d/minicam
 # Sensor link at 891 Mbit/s (applied at the next boot; set now if idle).
 install -m 644 system/imx327-mipi.conf /etc/modprobe.d/imx327-mipi.conf
 echo 1 > /sys/module/imx327_mipi/parameters/mipi_891 2>/dev/null || true
+install -m 644 system/imx585-mipi.conf /etc/modprobe.d/imx585-mipi.conf
+echo 4 > /sys/module/imx585_mipi/parameters/lanes 2>/dev/null || true
 install -m 644 system/90-minicam-led.rules /etc/udev/rules.d/90-minicam-led.rules
 udevadm control --reload
 udevadm trigger --action=add --subsystem-match=leds

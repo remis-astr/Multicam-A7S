@@ -28,7 +28,7 @@
     const rh = al(h, z.roi_min[1], z.roi_step[1], z.roi_max[1]);
     const t = z.timing;
     const line = Math.max(rw * t.bits * t.line_clk_per_bit + t.line_extra, t.line_min);
-    return { w: rw, h: rh, fps: t.clock_hz / (line * (rh + t.vblank)) };
+    return { w: rw, h: rh, fps: t.clock_hz / (line * (rh + t.vblank) * (t.frame_mult || 1)) };
   }
   const offText = (z) => (z.crop_offset[0] || z.crop_offset[1] ? ` · décalage ${z.crop_offset[0]}, ${z.crop_offset[1]}` : ' · centrée');
   const zoneText = (z) => `${z.mode} ${z.size[0]}×${z.size[1]}${z.binned ? ' (binning)' : ''}${offText(z)}`;

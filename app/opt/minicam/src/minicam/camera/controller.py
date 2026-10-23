@@ -454,6 +454,18 @@ class CameraController:
                 pass
         return zone.line_min
 
+    def _zone_line_clk(self) -> float:
+        """Horloges de ligne par bit transmis du lien en cours : moitié
+        en 4 voies (paramètre lanes des drivers starvis2)."""
+        zone = self.profile.zone
+        try:
+            p = Path(f"/sys/module/{self.sensor}_mipi/parameters/lanes")
+            if p.read_text().strip() == "4":
+                return zone.line_clk_per_bit / 2
+        except OSError:
+            pass
+        return zone.line_clk_per_bit
+
     def zone_status(self) -> dict[str, Any] | None:
         zone = self.profile.zone
         if zone is None:
@@ -462,9 +474,11 @@ class CameraController:
         return {
             "array": list(zone.array), "roi_min": list(zone.roi_min), "roi_max": list(zone.roi_max),
             "roi_step": list(zone.roi_step),
-            "timing": {"clock_hz": zone.clock_hz, "line_clk_per_bit": zone.line_clk_per_bit,
+            "timing": {"clock_hz": zone.clock_hz, "line_clk_per_bit": self._zone_line_clk(),
                        "line_extra": zone.line_extra, "line_min": self._zone_line_min(),
-                       "vblank": zone.vblank, "bits": zone.bits},
+                       "vblank": zone.vblank, "bits": zone.bits,
+                       # ClearHDR : trame de deux lectures (VMAX doublé)
+                       "frame_mult": 2 if self.hdr else 1},
             "crop_offset": list(self.crop_offset),
             "crop_range": [(a - s) // 2 for a, s in zip(zone.array, mode.analog)] if mode.analog else [0, 0],
             # taille livrée (après recadrage logiciel en largeur) : celle de l'aperçu
