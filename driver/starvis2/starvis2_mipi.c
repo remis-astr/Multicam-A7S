@@ -28,8 +28,8 @@
  * frame stretch VMAX (20 bits), then HMAX, as in imx327_mipi.c.
  *
  * Modes:
- *  - IMX585 / IMX678: 1920x1080 2x2 binned (full field, digital average,
- *    55 fps: HMAX a quarter of the native one), 3840x2160 native,
+ *  - IMX585 / IMX678: 1920x1080 2x2 binned (full field; IMX585: digital
+ *    average, HMAX a quarter of the native one), 3840x2160 native,
  *    and centered native-resolution "planetary" crops 1916x1080 (not 1920:
  *    the VIN picks a window by size alone), 1280x720, 640x480 through the sensor's window cropping mode (WINMODE crop,
  *    PIX_HST/HWIDTH/VST/VWIDTH), which reads fewer lines and pixels;
@@ -108,6 +108,8 @@ MODULE_LICENSE("GPL");
 /* Lowest HMAX of the readout, measured 2026-10-23 (4 lanes): 450 good, 420
  * and below wrong signal / frame-rate collapse; 480 keeps ~7 % margin */
 #define SV2_HMAX_MIN		480
+/* Binned: HMAX a quarter of the native one (measured, see sv2_mode_hmax) */
+#define SV2_FAST_BINNING	1
 #elif defined(STARVIS2_IMX678)
 #define SENSOR_NAME		"imx678_mipi"
 #define SENSOR_LABEL		"IMX678"
@@ -138,6 +140,9 @@ MODULE_LICENSE("GPL");
 #endif
 #ifndef SV2_HMAX_MIN
 #define SV2_HMAX_MIN		550	/* the 4-lane readout limit of Will's tables */
+#endif
+#ifndef SV2_FAST_BINNING
+#define SV2_FAST_BINNING	0	/* binned at the native HMAX until measured */
 #endif
 
 /* Window origin of the active area (Will's imx585.c: PIX_HST 8, PIX_VST 12). */
@@ -405,9 +410,10 @@ static unsigned int sv2_mode_hmax(const struct sv2_mode *m)
 	 * /2) and sends half-width lines, each over two HMAX periods: the link
 	 * needs a quarter of the full-width HMAX. IMX585, 891 Mbit/s: HMAX 550
 	 * = 55 fps, complete frames down to 500 (61 fps), 450 loses lines.
+	 * Other sensors: the native HMAX until their binning is measured.
 	 */
 	if (m->binned)
-		return max(DIV_ROUND_UP(full, 4), hmax_min);
+		return SV2_FAST_BINNING ? max(DIV_ROUND_UP(full, 4), hmax_min) : full;
 	if (m->width >= SV2_ACTIVE_W)
 		return full;
 	h = DIV_ROUND_UP(full * sv2_win_width(m), SV2_ACTIVE_W);
