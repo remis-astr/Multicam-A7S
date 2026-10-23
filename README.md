@@ -13,7 +13,7 @@ directe** du VIN Allwinner et un **rendu couleur logiciel** (OpenCV, Halide).
 
 État au 17 octobre 2026 : capteurs **IMX327** (module Innomaker, 1080p,
 540p, 480p) et **IMX477** (caméra HQ, 13 modes jusqu'à 4056×3040) validés
-de bout en bout. Mise à jour du 23 octobre : **IMX585** (StarlightEye) validé :
+de bout en bout. Mise à jour du 23 octobre : **IMX585** (module Soho Enterprise) validé :
 tous les modes, zone capteur, bascule LCG/HCG automatique et ClearHDR. Drivers
 IMX462, IMX678 et IMX662 écrits, pas encore essayés sur la carte. Timelapse allsky avec vidéo MP4, débruitage sur le
 NPU et détection des traînées sur la carte. Mise à jour du 21 octobre :
@@ -77,9 +77,9 @@ détection des traînées et débruitage temporel par réseaux appris, sur le NP
 | Wi-Fi client, mode INDI | Masqués : propres au Pi |
 | IMX477 (caméra HQ) | Oui : 13 modes aux cadences calculées, 12 Mpx en RAW ; **zone capteur** : fenêtre déplacée sur le capteur pendant le flux (clic sur l'aperçu), zone libre 256×128…4048×3040 (804 i/s en 256×128, 227 i/s en 832×576) |
 | Zone capteur IMX327/IMX462 | Oui : bandes 540/480 centrées et déplaçables pendant le flux (lignes sur le capteur, largeur en logiciel), hauteur libre 64…1080 (544 i/s en 1920×64) |
-| IMX585 (StarlightEye) | Oui : 1920×1080 binné et 3840×2160 15 i/s, 1916×1080 58 i/s, 1280×720 125 i/s, 640×480 237 i/s ; **zone capteur** (fenêtre déplacée pendant le flux, zone libre 256×128…3840×2160, 620 i/s en 256×128) |
+| IMX585 (module Soho Enterprise) | Oui : 1920×1080 binné 60 i/s (moyenne 2×2 numérique sur la puce, même S/B qu'un binning logiciel), 3840×2160 15 i/s, 1916×1080 58 i/s, 1280×720 125 i/s, 640×480 237 i/s ; **zone capteur** (fenêtre déplacée pendant le flux, zone libre 256×128…3840×2160, 620 i/s en 256×128) |
 | IMX585 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×19 (HCG ×5,85, sans saut de luminosité mesuré), gain jusqu'à ×374, pastille LCG/HCG à côté du gain |
-| IMX585 : ClearHDR | Case à côté du gain : fusion HG/LG sur le capteur, RAW12 compressé puis linéarisé en 16 bits par Multicam (FITS, SER), cadence moitié, gain ≤ ×15,85. Le RAW16 linéaire du Pi est impossible : le TDM de l'A733 n'accepte que 8/10/12 bits |
+| IMX585 : ClearHDR | Case à côté du gain : fusion HG/LG sur le capteur, RAW12 compressé puis linéarisé en 16 bits par Multicam (FITS, SER), cadence moitié (binné 30 i/s), gain ≤ ×15,85. Le RAW16 linéaire du Pi est impossible : le TDM de l'A733 n'accepte que 8/10/12 bits |
 | IMX462, IMX678, IMX662 | Drivers et overlays prêts (mêmes contrôles de zone que l'IMX585 pour l'IMX678/662), non essayés |
 
 ---

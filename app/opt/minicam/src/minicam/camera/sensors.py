@@ -334,8 +334,9 @@ IMX477 = SensorProfile(
 # read by the sensor's window cropping mode (fewer lines and pixels, hence
 # faster): 1916x1080 (not 1920: the VIN picks a mode by size alone and
 # 1920x1080 is the binned mode; the sensor reads 1920), 1280x720, 640x480.
-# Measured on the IMX585 (2026-10-23): binned and native 15 fps, crops
-# 57.8 / 125 / 237 fps; IMX662 estimated 30 / 63 / 173 fps. Black level 50
+# Measured on the IMX585 (2026-10-23, Soho Enterprise module): binned 60 fps
+# (on-chip digital 2x2 average, HMAX a quarter of the native one), native
+# 15 fps, crops 57.8 / 125 / 237 fps; ClearHDR halves them; IMX662 estimated 30 / 63 / 173 fps. Black level 50
 # in the BLKLEVEL register = 200 in 12-bit = 3200 here. Bayer: the drivers'
 # unflipped RGGB. Light modes first: the default mode is raw_modes[0].
 #

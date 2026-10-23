@@ -362,7 +362,7 @@ class _SensorBody(BaseModel):
 _SENSOR_TOOL = "/usr/local/sbin/minicam-select-sensor"
 _SENSOR_LABELS = {
     "imx327": "IMX327 (Innomaker)", "imx462": "IMX462",
-    "imx477": "IMX477 (caméra HQ)", "imx585": "IMX585 (StarlightEye)",
+    "imx477": "IMX477 (caméra HQ)", "imx585": "IMX585 (Soho Enterprise)",
     "imx678": "IMX678 (StarlightEye)", "imx662": "IMX662 (StarlightEye)",
 }
 

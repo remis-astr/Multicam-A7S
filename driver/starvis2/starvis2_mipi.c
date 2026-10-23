@@ -27,7 +27,8 @@
  * frame stretch VMAX (20 bits), then HMAX, as in imx327_mipi.c.
  *
  * Modes:
- *  - IMX585 / IMX678: 1920x1080 2x2 binned (full field), 3840x2160 native,
+ *  - IMX585 / IMX678: 1920x1080 2x2 binned (full field, digital average,
+ *    55 fps: HMAX a quarter of the native one), 3840x2160 native,
  *    and centered native-resolution "planetary" crops 1916x1080 (not 1920:
  *    the VIN picks a window by size alone), 1280x720, 640x480 through the sensor's window cropping mode (WINMODE crop,
  *    PIX_HST/HWIDTH/VST/VWIDTH), which reads fewer lines and pixels;
@@ -202,7 +203,7 @@ MODULE_LICENSE("GPL");
  */
 static uint inck = 24000000;
 module_param(inck, uint, 0444);
-MODULE_PARM_DESC(inck, "Module oscillator in Hz: 24000000 (StarlightEye, default), 27000000, 37125000, 72000000, 74250000");
+MODULE_PARM_DESC(inck, "Module oscillator in Hz: 24000000 (StarlightEye and Soho Enterprise IMX585 modules, default), 27000000, 37125000, 72000000, 74250000");
 
 static uint link_mbps = 891;	/* set through link_ops, after the mode table */
 
@@ -390,7 +391,16 @@ static unsigned int sv2_mode_hmax(const struct sv2_mode *m)
 	unsigned int full = hmax_4l[sv2_rate_index()] * 2;
 	unsigned int h;
 
-	if (m->binned || m->width >= SV2_ACTIVE_W)
+	/*
+	 * Binned: the sensor still reads the whole array, but averages 2x2 in
+	 * the digital domain (measured 2026-10-23: same signal as native, noise
+	 * /2) and sends half-width lines, each over two HMAX periods: the link
+	 * needs a quarter of the full-width HMAX. IMX585, 891 Mbit/s: HMAX 550
+	 * = 55 fps, complete frames down to 500 (61 fps), 450 loses lines.
+	 */
+	if (m->binned)
+		return max(DIV_ROUND_UP(full, 4), hmax_min);
+	if (m->width >= SV2_ACTIVE_W)
 		return full;
 	h = DIV_ROUND_UP(full * sv2_win_width(m), SV2_ACTIVE_W);
 	return max(h, hmax_min);
