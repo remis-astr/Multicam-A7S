@@ -212,6 +212,33 @@ def _zone_busy(app: Any) -> str | None:
     return None
 
 
+@router.get("/api/gain_info")
+async def gain_info(request: Request) -> JSONResponse:
+    """Plafond du gain et bascule LCG/HCG du capteur (gain_badge.js)."""
+    camera = request.app.state.camera
+    return JSONResponse({"gain": camera.gain, "gain_max": camera.gain_max,
+                         "hcg": camera.hcg_status(),
+                         "hdr": camera.hdr if camera.profile.clear_hdr else None})
+
+
+@router.post("/api/hdr")
+async def set_hdr(request: Request) -> JSONResponse:
+    """ClearHDR marche/arrêt (IMX585) : caméra rouverte."""
+    body = await request.json()
+    camera = request.app.state.camera
+    busy = _zone_busy(request.app)
+    if busy:
+        return JSONResponse({"error": busy}, status_code=409)
+    try:
+        await asyncio.get_event_loop().run_in_executor(None, camera.set_hdr, bool(body.get("enabled")))
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:  # noqa: BLE001 — caméra qui ne rouvre pas
+        log.error("hdr : %s", e)
+        return JSONResponse({"error": str(e)}, status_code=500)
+    return JSONResponse({"hdr": camera.hdr, "gain": camera.gain, "gain_max": camera.gain_max})
+
+
 @router.get("/api/sensor_zone")
 async def sensor_zone(request: Request) -> JSONResponse:
     """Fenêtre du capteur (sensor_zone.js) ; null si le driver n'en a pas."""

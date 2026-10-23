@@ -169,7 +169,8 @@ function syncClock() {
 function attachValueInput(el, min, max, onValid) {
   function commit() {
     const v = parseFloat(el.value);
-    if (isNaN(v) || v < min || v > max) {
+    const hi = typeof max === 'function' ? max() : max;
+    if (isNaN(v) || v < min || v > hi) {
       el.classList.add('input-error');
     } else {
       el.classList.remove('input-error');
@@ -180,7 +181,8 @@ function attachValueInput(el, min, max, onValid) {
   el.addEventListener('keydown', e => { if (e.key === 'Enter') { commit(); el.blur(); } });
 }
 
-attachValueInput(elGainInput, 1, 64, v => send({ cmd: 'set_gain', value: v }));
+// plafond du capteur (gain_max du statut, posé dans le champ)
+attachValueInput(elGainInput, 1, () => parseFloat(elGainInput.max) || 64, v => send({ cmd: 'set_gain', value: v }));
 
 attachValueInput(elExpoInput, 0.1, 120000, v => send({ cmd: 'set_exposure', value_ms: v }));
 

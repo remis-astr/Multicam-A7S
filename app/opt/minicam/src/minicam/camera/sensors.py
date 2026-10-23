@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numpy as np
 from dataclasses import dataclass
 
 
@@ -52,6 +53,35 @@ class RawMode:
         """RAW/main size as seen by everything downstream of capture (UI,
         FITS header, WS metadata) — `size` narrowed to `crop_width` if set."""
         return (self.crop_width or self.size[0], self.size[1])
+
+
+# "HCG Active" control of the starvis2 driver (read only)
+HCG_CTRL = 0x00982906
+
+# ClearHDR of the starvis2 driver (IMX585, 2026-10-23): V4L2 control
+# WIDE_DYNAMIC_RANGE, set before the stream starts. The sensor fuses its HG
+# and LG reads into 16 bits and compresses them to RAW12 (the A733 cannot
+# take RAW16): out = black + C(f), C of slope 1 up to 500, 1/4 up to 11500,
+# 1/64 above, black 200 in 12 bits added after. Measured on the A7S: f =
+# 24.8 x the normal-mode 12-bit ADU (1.55 x on the 16-bit scale), saturation
+# f = 52780. Multicam linearises every frame to 16 bits: black_level + f.
+WDR_CTRL = 0x009A0915
+HDR_KNEES = (500, 11500)
+HDR_SLOPES = (1, 4, 64)
+HDR_GAIN_MAX = 15.85        # gain register <= 80 (24 dB) in ClearHDR
+HDR_EXP_MIN_LINES = 3       # 1-2 lines read 0 in ClearHDR (measured)
+
+
+def hdr_linear_lut(black12: float, black16: int) -> np.ndarray:
+    """Table RAW12 compressé -> 16 bits linéaire (noir black16)."""
+    c = np.arange(4096, dtype=np.float64) - black12
+    k1, k2 = HDR_KNEES
+    s1, s2, s3 = HDR_SLOPES
+    y1 = k1 / s1                       # compressed value at the first knee
+    y2 = y1 + (k2 - k1) / s2
+    f = np.where(c <= y1, c * s1,
+                 np.where(c <= y2, k1 + (c - y1) * s2, k2 + (c - y2) * s3))
+    return np.clip(np.rint(black16 + f), 0, 65535).astype(np.uint16)
 
 
 @dataclass(frozen=True)
@@ -118,6 +148,13 @@ class SensorProfile:
     black_level: int = 0
     # Movable window and "zone" mode (last of raw_modes), if the driver has them
     zone: SensorZone | None = None
+    # Conversion gain switched by the driver (A7S starvis2, 2026-10-23): the
+    # gain stays the effective, LCG-equivalent gain; from this value on the
+    # driver uses HCG (lower read noise) and reports it by HCG_CTRL. None =
+    # no automatic switch.
+    hcg_threshold: float | None = None
+    # ClearHDR available (starvis2 driver, IMX585): see WDR_CTRL
+    clear_hdr: bool = False
 
     def get_raw_mode(self, name: str) -> RawMode:
         for m in self.raw_modes:
@@ -296,28 +333,50 @@ IMX477 = SensorProfile(
 # the Pi's full-field modes, centered native-resolution "planetary" crops
 # read by the sensor's window cropping mode (fewer lines and pixels, hence
 # faster): 1916x1080 (not 1920: the VIN picks a mode by size alone and
-# 1920x1080 is the binned mode), 1280x720, 640x480. Estimated rates at
-# 891 Mbit/s (to measure): IMX585/678 binned and native 15 fps, crops
-# ~58 / 125 / 237 fps; IMX662 30 / 63 / 173 fps. Black level 50 in the
-# BLKLEVEL register = 200 in 12-bit = 3200 here. Bayer: the drivers'
-# unflipped RGGB — unverified on real hardware. Light modes first: the
-# default mode is raw_modes[0].
+# 1920x1080 is the binned mode; the sensor reads 1920), 1280x720, 640x480.
+# Measured on the IMX585 (2026-10-23): binned and native 15 fps, crops
+# 57.8 / 125 / 237 fps; IMX662 estimated 30 / 63 / 173 fps. Black level 50
+# in the BLKLEVEL register = 200 in 12-bit = 3200 here. Bayer: the drivers'
+# unflipped RGGB. Light modes first: the default mode is raw_modes[0].
+#
+# Every window can be moved on the sensor while streaming, and "zone" is a
+# free-size native window (SensorZone, same controls as imx477_mipi). Driver
+# timing: HMAX (74.25 MHz) = full-width HMAX x window width / active width,
+# floored at 550; VMAX = height + the full frame's blanking; the window
+# width is rounded up to 16 by the driver (zone widths already are).
 _STARVIS2_4K_MODES = [
-    RawMode("1080p_bin", (1920, 1080), "SRGGB12_CSI2P", binned=True),
-    RawMode("1080p",     (1916, 1080), "SRGGB12_CSI2P", binned=False),
-    RawMode("720p",      (1280, 720),  "SRGGB12_CSI2P", binned=False),
-    RawMode("640x480",   (640, 480),   "SRGGB12_CSI2P", binned=False),
-    RawMode("native",    (3840, 2160), "SRGGB12_CSI2P", binned=False),
+    RawMode("1080p_bin", (1920, 1080), "SRGGB12_CSI2P", binned=True,  analog=(3840, 2160)),
+    RawMode("1080p",     (1916, 1080), "SRGGB12_CSI2P", binned=False, analog=(1916, 1080)),
+    RawMode("720p",      (1280, 720),  "SRGGB12_CSI2P", binned=False, analog=(1280, 720)),
+    RawMode("640x480",   (640, 480),   "SRGGB12_CSI2P", binned=False, analog=(640, 480)),
+    RawMode("native",    (3840, 2160), "SRGGB12_CSI2P", binned=False, analog=(3840, 2160)),
+    # free-size window, its size set by CameraController (zone_size)
+    RawMode("zone",      (1024, 768),  "SRGGB12_CSI2P", binned=False, analog=(1024, 768)),
 ]
+
+
+def _starvis2_zone(array: tuple[int, int], hmax_full: int, vmax_full: int) -> SensorZone:
+    return SensorZone(
+        array=array, roi_min=(256, 128), roi_max=array, roi_step=(16, 4),
+        ctrl_crop=(0x0098290A, 0x0098290B), ctrl_roi=(0x0098290C, 0x0098290D),
+        clock_hz=74.25e6, line_clk_per_bit=hmax_full / (array[0] * 12), line_extra=0,
+        line_min=550, vblank=vmax_full - array[1],
+    )
+
 
 IMX585 = SensorProfile(
     name="imx585",
     raw_modes=_STARVIS2_4K_MODES,
     raw_size=(3840, 2160),
     raw_format="SRGGB12_CSI2P",
-    gain_max=64.0,
+    # effective gain: analog x64 x HCG factor 5.85 (measured 2026-10-20 on
+    # RpiCamera3), HCG from x19 = lowest HCG analog gain (x3.24) x 5.85
+    gain_max=374.0,
     dtoverlay="imx585,2lane",
     black_level=3200,
+    zone=_starvis2_zone((3840, 2160), 2200, 2250),
+    hcg_threshold=19.0,
+    clear_hdr=True,
 )
 
 IMX678 = SensorProfile(
@@ -328,20 +387,23 @@ IMX678 = SensorProfile(
     gain_max=64.0,
     dtoverlay="imx678,2lane",
     black_level=3200,
+    zone=_starvis2_zone((3840, 2160), 2200, 2250),
 )
 
 IMX662 = SensorProfile(
     name="imx662",
     raw_modes=[
-        RawMode("1080p",   (1920, 1080), "SRGGB12_CSI2P", binned=False),
-        RawMode("720p",    (1280, 720),  "SRGGB12_CSI2P", binned=False),
-        RawMode("640x480", (640, 480),   "SRGGB12_CSI2P", binned=False),
+        RawMode("1080p",   (1920, 1080), "SRGGB12_CSI2P", binned=False, analog=(1920, 1080)),
+        RawMode("720p",    (1280, 720),  "SRGGB12_CSI2P", binned=False, analog=(1280, 720)),
+        RawMode("640x480", (640, 480),   "SRGGB12_CSI2P", binned=False, analog=(640, 480)),
+        RawMode("zone",    (1024, 768),  "SRGGB12_CSI2P", binned=False, analog=(1024, 768)),
     ],
     raw_size=(1920, 1080),
     raw_format="SRGGB12_CSI2P",
     gain_max=64.0,
     dtoverlay="imx662,2lane",
     black_level=3200,
+    zone=_starvis2_zone((1920, 1080), 1980, 1250),
 )
 
 SENSOR_PROFILES: dict[str, SensorProfile] = {

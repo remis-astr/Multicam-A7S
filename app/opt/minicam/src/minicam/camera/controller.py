@@ -13,7 +13,8 @@ import numpy as np
 
 from minicam.config import load_config, read_state, write_state
 from minicam.camera.request import FrameRequest
-from minicam.camera.sensors import SENSOR_PROFILES, RawMode, bits_from_format, get_sensor_profile
+from minicam.camera.sensors import (HCG_CTRL, HDR_EXP_MIN_LINES, HDR_GAIN_MAX, SENSOR_PROFILES, WDR_CTRL,
+                                    RawMode, bits_from_format, get_sensor_profile, hdr_linear_lut)
 from minicam.camera.v4l2cam import (V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera, find_sensor,
                                     set_subdev_ctrl)
 
@@ -85,7 +86,10 @@ class CameraController:
             log.error("Capteur inconnu %r en config — repli sur imx327", self.sensor)
             self.sensor = "imx327"
             self.profile = get_sensor_profile(self.sensor)
-        self.gain: float = min(state.get("gain", cfg["camera"]["default_gain"]), self.profile.gain_max)
+        # ClearHDR (profile.clear_hdr) : RAW12 compressé par le capteur,
+        # linéarisé ici en 16 bits (hdr_linear_lut) dès la capture
+        self.hdr: bool = bool(state.get("hdr", False)) and self.profile.clear_hdr
+        self.gain: float = min(state.get("gain", cfg["camera"]["default_gain"]), self.gain_max)
         self.exposure_us: int = int(state.get("exposure_us", cfg["camera"]["default_exposure_ms"] * 1000))
         self.raw_mode: str = state.get("raw_mode", self.profile.raw_modes[0].name)
         if self.raw_mode not in {m.name for m in self.profile.raw_modes}:
@@ -126,6 +130,7 @@ class CameraController:
         # add_frame_callback.
         self._frame_callbacks: list = []
         self._luts: tuple | None = None
+        self._hdr_lut: np.ndarray | None = None
         # Intervalle mesuré entre images (s), moyenne glissante : la cadence
         # réelle, pose comprise (estimation des durées d'enregistrement SER).
         self.frame_interval: float | None = None
@@ -157,8 +162,21 @@ class CameraController:
 
     @property
     def raw_bits(self) -> int:
+        if self.hdr:
+            return 16
         _, raw_format = self._raw_stream()
         return bits_from_format(raw_format)
+
+    @property
+    def gain_max(self) -> float:
+        return HDR_GAIN_MAX if self.hdr else self.profile.gain_max
+
+    @property
+    def raw_white(self) -> int:
+        """Valeur RAW de saturation (échelle de raw_bits)."""
+        if self.hdr:
+            return int(hdr_linear_lut(self.profile.black_level / 16, self.profile.black_level)[-1])
+        return 2 ** self.raw_bits - 1
 
     @property
     def raw_size(self) -> tuple[int, int]:
@@ -209,6 +227,10 @@ class CameraController:
                 for cid, v in zip(zone.ctrl_crop, self.crop_offset):
                     if cid is not None:
                         set_subdev_ctrl(cam.subdev, cid, v)
+            if self.profile.clear_hdr and cam.subdev:
+                set_subdev_ctrl(cam.subdev, WDR_CTRL, int(self.hdr))
+            self._hdr_lut = (hdr_linear_lut(self.profile.black_level / 16, self.profile.black_level)
+                             if self.hdr else None)
             cam.start()
             self._cam = cam
             try:
@@ -251,6 +273,9 @@ class CameraController:
                 continue
             if frame is None:
                 continue
+            lut = self._hdr_lut
+            if lut is not None and frame.array is not None:
+                frame.array = lut[frame.array]
             prev = self._frame
             if prev is not None and frame.sequence > prev.sequence:
                 dt = (frame.timestamp - prev.timestamp) / (frame.sequence - prev.sequence)
@@ -290,7 +315,7 @@ class CameraController:
         cam = self._cam
         if cam is None:
             return
-        lines_q4 = max(16, int(exposure_us * 16 / _LINE_US))
+        lines_q4 = max(16 * HDR_EXP_MIN_LINES if self.hdr else 16, int(exposure_us * 16 / _LINE_US))
         gain_q4 = max(16, int(round(gain * 16)))
         cam.set_ctrl(V4L2_CID_EXPOSURE, lines_q4)
         cam.set_ctrl(V4L2_CID_GAIN, gain_q4)
@@ -302,7 +327,7 @@ class CameraController:
 
     def set_gain(self, gain: float) -> None:
         with self._lock:
-            self.gain = max(1.0, min(self.profile.gain_max, gain))
+            self.gain = max(1.0, min(self.gain_max, gain))
             self._write_controls(self.exposure_us, self.gain)
         self._persist()
         log.info("Gain set to %.2f", self.gain)
@@ -310,7 +335,7 @@ class CameraController:
     def set_gain_transient(self, gain: float) -> float:
         """Apply gain to the sensor without updating self.gain or persisting.
         Used by timelapse auto-gain so restore_preview_settings recovers the original value."""
-        clamped = max(1.0, min(self.profile.gain_max, gain))
+        clamped = max(1.0, min(self.gain_max, gain))
         with self._lock:
             self._write_controls(self.exposure_us, clamped)
         return clamped
@@ -400,6 +425,22 @@ class CameraController:
         self._persist()
         log.info("Fenêtre libre %dx%d, décalage %s", size[0], size[1], self.crop_offset)
 
+    def set_hdr(self, enabled: bool) -> None:
+        """ClearHDR marche/arrêt (profile.clear_hdr) : caméra rouverte, gain
+        ramené sous le plafond du HDR."""
+        if not self.profile.clear_hdr:
+            raise ValueError(f"{self.sensor} : pas de ClearHDR")
+        reopen = self._cam is not None
+        with self._lock:
+            self._stop_locked()
+            self.hdr = bool(enabled)
+            self.gain = min(self.gain, self.gain_max)
+            self._luts = None
+        if reopen:
+            self.open()
+        self._persist()
+        log.info("ClearHDR %s", "activé" if self.hdr else "désactivé")
+
     def _zone_line_min(self) -> int:
         """Longueur de ligne minimale du lien en cours (IMX327 : HMAX 2200 à
         891 Mb/s, 4400 sinon — paramètre mipi_891 du driver)."""
@@ -434,6 +475,22 @@ class CameraController:
             "full_mode": min((m for m in self.profile.raw_modes if m.analog == zone.array),
                              key=lambda m: m.size[0] * m.size[1]).name,
         }
+
+    def hcg_status(self) -> dict[str, Any] | None:
+        """Gain de conversion (pastille LCG/HCG des pages) : état lu dans le
+        driver si la caméra est ouverte, sinon déduit du seuil ; None si le
+        capteur n'a pas de bascule automatique."""
+        t = self.profile.hcg_threshold
+        if t is None or self.hdr:
+            return None
+        hcg = self.gain >= t
+        cam = self._cam
+        if cam is not None and cam.subdev:
+            try:
+                hcg = bool(cam.get_ctrl(HCG_CTRL))
+            except OSError:
+                pass
+        return {"threshold": t, "active": hcg}
 
     def reset_mode_to_default(self) -> None:
         """Revenir (caméra fermée) au mode par défaut, persisté pour le
@@ -536,7 +593,7 @@ class CameraController:
             if not self._cam:
                 raise RuntimeError("Camera not open")
             exp_us = int(max(0.1, min(120000.0, exposure_ms)) * 1000)
-            self._write_controls(exp_us, max(1.0, min(self.profile.gain_max, gain)))
+            self._write_controls(exp_us, max(1.0, min(self.gain_max, gain)))
         try:
             frame = self._next_frame()
         finally:
@@ -593,7 +650,7 @@ class CameraController:
             return luts
         black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
         x = np.arange(2 ** bits, dtype=np.float32)
-        lin = np.clip((x - black) / (2 ** bits - 1 - black), 0.0, None)
+        lin = np.clip((x - black) / (self.raw_white - black), 0.0, None)
 
         def lut(gain: float) -> np.ndarray:
             v = np.clip(lin * gain, 0.0, 1.0) ** (1 / 2.2)
@@ -666,7 +723,9 @@ class CameraController:
         return {
             "sensor": self.sensor,
             "gain": self.gain,
-            "gain_max": self.profile.gain_max,
+            "gain_max": self.gain_max,
+            "hcg": self.hcg_status(),
+            "hdr": self.hdr if self.profile.clear_hdr else None,
             "exposure_us": self.exposure_us,
             "exposure_ms": self.exposure_us / 1000,
             "raw_mode": self.raw_mode,
@@ -707,5 +766,6 @@ class CameraController:
             "noise_reduction": self.noise_reduction,
             "crop_offset": list(self.crop_offset),
             "zone_size": list(self.zone_size),
+            "hdr": self.hdr,
         })
         write_state(state)

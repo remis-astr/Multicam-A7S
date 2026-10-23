@@ -32,6 +32,26 @@
  *    the VIN picks a window by size alone), 1280x720, 640x480 through the sensor's window cropping mode (WINMODE crop,
  *    PIX_HST/HWIDTH/VST/VWIDTH), which reads fewer lines and pixels;
  *  - IMX662: 1920x1080 native and the 1280x720, 640x480 crops.
+ *  - a free window, last ("ROI Width/Height", as imx477_mipi.c and the
+ *    RpiCamera3 imx585.c): native crop of any size (16 x 4 steps) set while
+ *    not streaming; the VIN reads sensor_win_sizes at S_FMT, so request the
+ *    new size afterwards.
+ *
+ * ClearHDR (IMX585, 2026-10-23, from RpiCamera3's imx585.c): control
+ * V4L2_CID_WIDE_DYNAMIC_RANGE (set while not streaming) streams the sensor's
+ * on-chip HG/LG fusion in RAW12 with gradation compression: the 16-bit fused
+ * value is compressed piecewise linearly (slope 1 up to 500, 1/4 up to 11500,
+ * 1/64 above: 0..65535 -> 0..4094), to be linearised by the application.
+ * The A733 cannot take the sensor's linear RAW16: its TDM (offline path)
+ * accepts 8/10/12-bit buses only. VMAX doubled, SHR >= 10, gain register
+ * <= 80 (24 dB), always LCG. Fusion: hdr_gain (EXP_GAIN), hdr_blend (EXP_BK),
+ * thresholds 512 / 1024 (RpiCamera3's defaults).
+ *
+ * Movable crop (2026-10-23): "Crop X/Y Offset" move the crop window from its
+ * centred position, in image pixels (positive = right/down), in steps of 4
+ * (Bayer phase kept, PIX_VST multiple of 4), clamped to the active area.
+ * Applied at stream start and live while streaming (PIX_HST/PIX_VST under
+ * REGHOLD, as RpiCamera3's driver). No effect on full-field modes.
  *
  * TO VALIDATE ON HARDWARE (nothing here has run yet):
  *  - crop timing: VMAX = height + the full frame's vertical blanking, HMAX
@@ -79,6 +99,10 @@ MODULE_LICENSE("GPL");
 #define SV2_HAS_BINNING		1
 /* min HMAX, 4-lane, 12-bit, all pixels, at 891 / 1188 / 1440 Mbit/s */
 #define SV2_HMAX_4L		{1100, 792, 660}
+/* HCG / LCG sensitivity x1000, measured 2026-10-20 (RpiCamera3,
+ * tools/measure_imx585_hcg.py); 0 = unknown, no automatic switch */
+#define SV2_HCG_FACTOR_MILLI	5850
+#define SV2_HAS_CLEARHDR	1
 #elif defined(STARVIS2_IMX678)
 #define SENSOR_NAME		"imx678_mipi"
 #define SENSOR_LABEL		"IMX678"
@@ -89,6 +113,7 @@ MODULE_LICENSE("GPL");
 #define SV2_VMAX_FULL		2250
 #define SV2_HAS_BINNING		1
 #define SV2_HMAX_4L		{1100, 792, 660}
+#define SV2_HCG_FACTOR_MILLI	0
 #elif defined(STARVIS2_IMX662)
 #define SENSOR_NAME		"imx662_mipi"
 #define SENSOR_LABEL		"IMX662"
@@ -99,13 +124,31 @@ MODULE_LICENSE("GPL");
 #define SV2_VMAX_FULL		1250
 #define SV2_HAS_BINNING		0
 #define SV2_HMAX_4L		{990, 660, 660}
+#define SV2_HCG_FACTOR_MILLI	0
 #else
 #error "define STARVIS2_IMX585, STARVIS2_IMX678 or STARVIS2_IMX662"
+#endif
+#ifndef SV2_HAS_CLEARHDR
+#define SV2_HAS_CLEARHDR	0
 #endif
 
 /* Window origin of the active area (Will's imx585.c: PIX_HST 8, PIX_VST 12). */
 #define CROP_HST0		8
 #define CROP_VST0		12
+
+/* Movable crop and free window: same control IDs as imx477_mipi.c */
+#define V4L2_CID_SV2_BASE	(V4L2_CID_USER_BASE + 0x2000)
+#define V4L2_CID_SV2_HCG	(V4L2_CID_SV2_BASE + 6)	/* RpiCamera3 id, read only here */
+#define V4L2_CID_SV2_CROP_X	(V4L2_CID_SV2_BASE + 10)
+#define V4L2_CID_SV2_CROP_Y	(V4L2_CID_SV2_BASE + 11)
+#define V4L2_CID_SV2_ROI_WIDTH	(V4L2_CID_SV2_BASE + 12)
+#define V4L2_CID_SV2_ROI_HEIGHT	(V4L2_CID_SV2_BASE + 13)
+#define SV2_ROI_MIN_W		256
+#define SV2_ROI_MIN_H		128
+#define SV2_ROI_STEP_W		16	/* PIX_HWIDTH */
+#define SV2_ROI_STEP_H		4	/* PIX_VWIDTH */
+#define SV2_ROI_DEF_W		1024
+#define SV2_ROI_DEF_H		768
 
 /* ------------------------------------------------------------------------
  * Registers
@@ -131,6 +174,7 @@ MODULE_LICENSE("GPL");
 #define SV2_HMAX_MAX		0xffff
 #define SV2_SHR0		0x3050	/* 20 bits */
 #define SV2_SHR_MIN		8
+#define SV2_SHR_MIN_HDR		10
 #define SV2_XXS_OUTSEL		0x30a4
 #define SV2_XXS_DRV		0x30a6
 #define SV2_EXTMODE		0x30ce
@@ -146,7 +190,12 @@ MODULE_LICENSE("GPL");
 /* 0..240 at 0.3 dB/step (72 dB, analog then digital). */
 #define SV2_GAIN_REG_MAX	240
 #define SV2_GAIN_REG_MIN_HCG	34
+#define SV2_GAIN_REG_MAX_HDR	80	/* 24 dB in ClearHDR */
 #define SV2_GAIN_Q4_MAX		(3981 << 4)	/* 10^(72/20) */
+/* Effective gain (LCG equivalent): x HCG factor at the top */
+#define SV2_GAIN_Q4_MAX_EFF	(SV2_HCG_FACTOR_MILLI ?				\
+	(unsigned int)((u64)SV2_GAIN_Q4_MAX * SV2_HCG_FACTOR_MILLI / 1000) :	\
+	SV2_GAIN_Q4_MAX)
 
 /* ------------------------------------------------------------------------
  * Module parameters
@@ -157,9 +206,28 @@ MODULE_PARM_DESC(inck, "Module oscillator in Hz: 24000000 (StarlightEye, default
 
 static uint link_mbps = 891;	/* set through link_ops, after the mode table */
 
-static bool hcg_mode;
-module_param(hcg_mode, bool, 0664);
-MODULE_PARM_DESC(hcg_mode, "High conversion gain (FDG_SEL0); gain register then starts at 34");
+/*
+ * Conversion gain (FDG_SEL0). V4L2_CID_GAIN is the effective gain, LCG
+ * equivalent: in auto mode the driver switches to HCG from hcg_gain on, with
+ * analog gain = effective / HCG factor (register >= 34, i.e. x3.24: x19
+ * effective on the IMX585, continuous with LCG). Gain and FDG_SEL0 are
+ * written under REGHOLD, so they take effect on the same frame.
+ */
+static uint hcg = SV2_HCG_FACTOR_MILLI ? 2 : 0;
+module_param(hcg, uint, 0664);
+MODULE_PARM_DESC(hcg, "Conversion gain: 0 = LCG, 1 = HCG (gain register >= 34), 2 = automatic from hcg_gain (default on the IMX585, the only one measured)");
+
+static uint hcg_gain = 19;
+module_param(hcg_gain, uint, 0664);
+MODULE_PARM_DESC(hcg_gain, "Automatic mode: effective gain (x) from which HCG is used (default 19, the lowest HCG analog gain x HCG factor)");
+
+static uint hdr_gain = 2;
+module_param(hdr_gain, uint, 0664);
+MODULE_PARM_DESC(hdr_gain, "ClearHDR: HG/LG gain difference EXP_GAIN (0 = +0, 1 = +6, 2 = +12 dB default, 3 = +18, 4 = +24, 5 = +29.1 dB)");
+
+static uint hdr_blend = 0;
+module_param(hdr_blend, uint, 0664);
+MODULE_PARM_DESC(hdr_blend, "ClearHDR: HG/LG blending EXP_BK (0 = 1/2-1/2 default, 1 = HG 3/4, 3 = HG 7/8, 4 = HG 15/16, 6 = HG 1/16, 7 = HG 1/8, 8 = HG 1/4)");
 
 static uint black_level = 50;
 module_param(black_level, uint, 0664);
@@ -204,6 +272,41 @@ static int sv2_write16(struct v4l2_subdev *sd, addr_type reg, unsigned int val)
 	return ret ? ret : sensor_write(sd, reg + 1, (val >> 8) & 0xff);
 }
 
+#if SV2_HAS_CLEARHDR
+/* RpiCamera3 imx585.c: common_clearHDR_mode / common_normal_mode */
+static struct regval_list sv2_clearhdr_regs[] = {
+	{0x301a, 0x10},	/* WDMODE: Clear HDR */
+	{0x3024, 0x02},	/* COMBI_EN */
+	{0x3069, 0x02},
+	{0x3074, 0x63},
+	{0x3930, 0xe6}, {0x3931, 0x00},	/* DUR */
+	{0x3a4c, 0x61}, {0x3a4d, 0x02},
+	{0x3a50, 0x70}, {0x3a51, 0x02},
+	{0x3e10, 0x17},	/* ADTHEN */
+	{0x493c, 0x41}, {0x4940, 0x41},
+	{0x36ef, 0x01},	/* CCMP_EN: gradation compression to 12 bits */
+	{0x36e8, 0xf4}, {0x36e9, 0x01}, {0x36ea, 0x00},	/* CCMP1_EXP 500 */
+	{0x36e4, 0xec}, {0x36e5, 0x2c}, {0x36e6, 0x00},	/* CCMP2_EXP 11500 */
+	{0x36ee, 0x02},	/* ACMP1_EXP: slope 1/4 */
+	{0x36ec, 0x06},	/* ACMP2_EXP: slope 1/64 */
+	{0x36d0, 0x00}, {0x36d1, 0x02},	/* EXP_TH_H 512 */
+	{0x36d4, 0x00}, {0x36d5, 0x04},	/* EXP_TH_L 1024 */
+};
+
+static struct regval_list sv2_normal_regs[] = {
+	{0x301a, 0x00},	/* WDMODE: Normal */
+	{0x3024, 0x00},
+	{0x3069, 0x00},
+	{0x3074, 0x64},
+	{0x3930, 0x0c}, {0x3931, 0x01},
+	{0x3a4c, 0x39}, {0x3a4d, 0x01},
+	{0x3a50, 0x48}, {0x3a51, 0x01},
+	{0x3e10, 0x10},
+	{0x493c, 0x23}, {0x4940, 0x23},
+	{0x3081, 0x00},	/* EXP_GAIN */
+};
+#endif
+
 static int sv2_write20(struct v4l2_subdev *sd, addr_type reg, unsigned int val)
 {
 	int ret = sensor_write(sd, reg, val & 0xff);
@@ -220,9 +323,10 @@ static int sv2_write20(struct v4l2_subdev *sd, addr_type reg, unsigned int val)
 struct sv2_mode {
 	unsigned int width, height;
 	bool binned;
+	bool roi;		/* free window: size from the ROI controls */
 };
 
-static const struct sv2_mode sv2_modes[] = {
+static struct sv2_mode sv2_modes[] = {
 #if SV2_HAS_BINNING
 	{1920, 1080, true},			/* full field, 2x2 binned */
 	{SV2_ACTIVE_W, SV2_ACTIVE_H, false},	/* native */
@@ -235,28 +339,30 @@ static const struct sv2_mode sv2_modes[] = {
 	{SV2_HAS_BINNING ? 1916 : 1920, 1080, false},
 	{1280, 720, false},
 	{640, 480, false},
+	{SV2_ROI_DEF_W, SV2_ROI_DEF_H, false, true},	/* free window, last */
 };
+#define SV2_ROI_MODE	(&sv2_modes[ARRAY_SIZE(sv2_modes) - 1])
 
 #define SV2_WIN(i) {						\
 	.width = 0, .height = 0, .hoffset = 0, .voffset = 0,	\
 	.pclk = SV2_CLK, .bin_factor = 1,			\
 	.intg_min = SV2_EXP_MIN << 4,				\
 	.intg_max = SV2_EXP_LINES_MAX << 4,			\
-	.gain_min = 1 << 4, .gain_max = SV2_GAIN_Q4_MAX,	\
+	.gain_min = 1 << 4, .gain_max = SV2_GAIN_Q4_MAX_EFF,	\
 	.regs = NULL, .regs_size = 0, .set_size = NULL,		\
 	.top_clk = 300000000, .isp_clk = 297000000,		\
 	.mipi_bps = 891 * 1000 * 1000,				\
 }
 
 static struct sensor_win_size sensor_win_sizes[ARRAY_SIZE(sv2_modes)] = {
-	SV2_WIN(0), SV2_WIN(1), SV2_WIN(2),
+	SV2_WIN(0), SV2_WIN(1), SV2_WIN(2), SV2_WIN(3),
 #if SV2_HAS_BINNING
-	SV2_WIN(3), SV2_WIN(4),
+	SV2_WIN(4), SV2_WIN(5),
 #endif
 };
 #define N_WIN_SIZES (ARRAY_SIZE(sensor_win_sizes))
 
-static const struct sv2_mode *sv2_mode_of(struct sensor_win_size *w)
+static struct sv2_mode *sv2_mode_of(struct sensor_win_size *w)
 {
 	return &sv2_modes[w - sensor_win_sizes];
 }
@@ -264,6 +370,16 @@ static const struct sv2_mode *sv2_mode_of(struct sensor_win_size *w)
 static int sv2_rate_index(void)
 {
 	return link_mbps >= 1440 ? 2 : link_mbps >= 1188 ? 1 : 0;
+}
+
+/*
+ * Width of the sensor's crop window. PIX_HWIDTH must be a multiple of 16:
+ * with 1916 the IMX585 sends only 1071 of 1080 lines (measured 23/10);
+ * with 1920 the VIN drops the extra columns of each line.
+ */
+static unsigned int sv2_win_width(const struct sv2_mode *m)
+{
+	return min_t(unsigned int, ALIGN(m->width, 16), SV2_ACTIVE_W);
 }
 
 /* Minimum HMAX of a mode: the full-width 2-lane value (4-lane table x2),
@@ -276,7 +392,7 @@ static unsigned int sv2_mode_hmax(const struct sv2_mode *m)
 
 	if (m->binned || m->width >= SV2_ACTIVE_W)
 		return full;
-	h = DIV_ROUND_UP(full * m->width, SV2_ACTIVE_W);
+	h = DIV_ROUND_UP(full * sv2_win_width(m), SV2_ACTIVE_W);
 	return max(h, hmax_min);
 }
 
@@ -292,6 +408,11 @@ static unsigned int sv2_base_vts;	/* VMAX for the requested frame rate */
 static unsigned int sv2_vts;		/* VMAX programmed */
 static unsigned int sv2_hmax;		/* HMAX programmed */
 static unsigned int sv2_gain_reg;
+static bool sv2_hcg;			/* FDG_SEL0 programmed */
+static bool sv2_hdr;			/* ClearHDR stream */
+static bool sv2_hdr_req;		/* ClearHDR control */
+static unsigned int sv2_shr_min = SV2_SHR_MIN;
+static int sv2_crop_x, sv2_crop_y;	/* image pixels from the centred window */
 
 static void sv2_update_timing(void)
 {
@@ -371,18 +492,18 @@ static int sensor_s_exp(struct v4l2_subdev *sd, unsigned int exp_val)
 	if (lines < SV2_EXP_MIN)
 		lines = SV2_EXP_MIN;
 
-	if (lines + SV2_SHR_MIN <= SV2_VMAX_MAX) {
+	if (lines + sv2_shr_min <= SV2_VMAX_MAX) {
 		hmax = base_h;
 		eff = lines;
-		vmax = max(sv2_base_vts, eff + SV2_SHR_MIN);
+		vmax = max(sv2_base_vts, eff + sv2_shr_min);
 	} else {
-		hmax = DIV_ROUND_UP_ULL((u64)lines * base_h, SV2_VMAX_MAX - SV2_SHR_MIN);
+		hmax = DIV_ROUND_UP_ULL((u64)lines * base_h, SV2_VMAX_MAX - sv2_shr_min);
 		if (hmax > SV2_HMAX_MAX)
 			hmax = SV2_HMAX_MAX;
 		eff = DIV_ROUND_CLOSEST_ULL((u64)lines * base_h, hmax);
-		if (eff > SV2_VMAX_MAX - SV2_SHR_MIN)
-			eff = SV2_VMAX_MAX - SV2_SHR_MIN;
-		vmax = eff + SV2_SHR_MIN;
+		if (eff > SV2_VMAX_MAX - sv2_shr_min)
+			eff = SV2_VMAX_MAX - sv2_shr_min;
+		vmax = eff + sv2_shr_min;
 	}
 
 	ret = sv2_write_timing(sd, hmax, vmax, vmax - eff);
@@ -433,18 +554,43 @@ static unsigned int sv2_gain_reg_to_q4(unsigned int reg)
 	return (unsigned int)(x >> 6);
 }
 
-static int sv2_write_gain_reg(struct v4l2_subdev *sd, unsigned int reg)
+/* Gain register and conversion gain, same frame */
+static int sv2_write_gain(struct v4l2_subdev *sd, unsigned int reg, bool high)
 {
 	int ret;
 
-	if (hcg_mode && reg < SV2_GAIN_REG_MIN_HCG)
+	if (sv2_hdr) {
+		high = false;
+		reg = min_t(unsigned int, reg, SV2_GAIN_REG_MAX_HDR);
+	}
+	if (high && reg < SV2_GAIN_REG_MIN_HCG)
 		reg = SV2_GAIN_REG_MIN_HCG;
 	if (reg > SV2_GAIN_REG_MAX)
 		reg = SV2_GAIN_REG_MAX;
-	ret = sv2_write16(sd, SV2_REG_GAIN, reg);
-	if (!ret)
-		sv2_gain_reg = reg;
-	return ret;
+	ret = sensor_write(sd, SV2_REGHOLD, 0x01);
+	ret |= sensor_write(sd, SV2_FDG_SEL0, high ? 0x01 : 0x00);
+	ret |= sv2_write16(sd, SV2_REG_GAIN, reg);
+	ret |= sensor_write(sd, SV2_REGHOLD, 0x00);
+	if (ret)
+		return -EIO;
+	sv2_gain_reg = reg;
+	sv2_hcg = high;
+	return 0;
+}
+
+static int sv2_write_gain_reg(struct v4l2_subdev *sd, unsigned int reg)
+{
+	return sv2_write_gain(sd, reg, sv2_hcg);
+}
+
+/* Effective gain (Q4) of the programmed register and conversion gain */
+static unsigned int sv2_gain_eff_q4(void)
+{
+	unsigned int g = sv2_gain_reg_to_q4(sv2_gain_reg);
+
+	if (sv2_hcg && SV2_HCG_FACTOR_MILLI)
+		g = (unsigned int)div_u64((u64)g * SV2_HCG_FACTOR_MILLI + 500, 1000);
+	return g;
 }
 
 static int sensor_g_gain(struct v4l2_subdev *sd, __s32 *value)
@@ -456,11 +602,18 @@ static int sensor_g_gain(struct v4l2_subdev *sd, __s32 *value)
 static int sensor_s_gain(struct v4l2_subdev *sd, int gain_val)
 {
 	struct sensor_info *info = to_state(sd);
+
+	unsigned int g = max(gain_val, 16);
+	bool high = !sv2_hdr && (hcg == 1 ||
+		    (hcg == 2 && SV2_HCG_FACTOR_MILLI && g >= hcg_gain << 4));
 	int ret;
 
-	ret = sv2_write_gain_reg(sd, sv2_gain_q4_to_reg(max(gain_val, 16)));
+	if (high && SV2_HCG_FACTOR_MILLI)
+		g = (unsigned int)div_u64((u64)g * 1000 + SV2_HCG_FACTOR_MILLI / 2,
+					  SV2_HCG_FACTOR_MILLI);
+	ret = sv2_write_gain(sd, sv2_gain_q4_to_reg(g), high);
 	if (!ret)
-		info->gain = sv2_gain_reg_to_q4(sv2_gain_reg);
+		info->gain = sv2_gain_eff_q4();
 	return ret;
 }
 
@@ -470,7 +623,7 @@ static int sensor_s_analogue_gain(struct v4l2_subdev *sd, int reg)
 	int ret = sv2_write_gain_reg(sd, reg);
 
 	if (!ret)
-		info->gain = sv2_gain_reg_to_q4(sv2_gain_reg);
+		info->gain = sv2_gain_eff_q4();
 	return ret;
 }
 
@@ -632,22 +785,62 @@ static struct sensor_format_struct sensor_formats[] = {
 /* ------------------------------------------------------------------------
  * Stream on/off
  */
+/* Window in native pixels: the whole active area when binned. */
+static unsigned int sv2_mode_win_w(const struct sv2_mode *m)
+{
+	return m->binned ? SV2_ACTIVE_W : sv2_win_width(m);
+}
+
+static unsigned int sv2_mode_win_h(const struct sv2_mode *m)
+{
+	return m->binned ? SV2_ACTIVE_H : m->height;
+}
+
+/* Start of the window on one axis: centred, plus the crop offset in
+ * multiples of 4, clamped to the active area. */
+static unsigned int sv2_crop_start(unsigned int origin, unsigned int size,
+				   unsigned int active, int off)
+{
+	int centre = ((active - size) / 2) & ~3U;
+	int d = clamp_t(int, off, -centre, (int)(active - size) - centre);
+
+	return origin + centre + (d >= 0 ? d & ~3 : -(-d & ~3));
+}
+
+static unsigned int sv2_hst(const struct sv2_mode *m)
+{
+	return sv2_crop_start(CROP_HST0, sv2_mode_win_w(m), SV2_ACTIVE_W, sv2_crop_x);
+}
+
+static unsigned int sv2_vst(const struct sv2_mode *m)
+{
+	return sv2_crop_start(CROP_VST0, sv2_mode_win_h(m), SV2_ACTIVE_H, sv2_crop_y);
+}
+
+/* Move the window while streaming */
+static int sv2_write_window_pos(struct v4l2_subdev *sd, const struct sv2_mode *m)
+{
+	int ret;
+
+	ret = sensor_write(sd, SV2_REGHOLD, 0x01);
+	ret |= sv2_write16(sd, SV2_PIX_HST, sv2_hst(m));
+	ret |= sv2_write16(sd, SV2_PIX_VST, sv2_vst(m));
+	ret |= sensor_write(sd, SV2_REGHOLD, 0x00);
+	sensor_dbg("window at %u,%u\n", sv2_hst(m), sv2_vst(m));
+	return ret ? -EIO : 0;
+}
+
 static int sv2_write_window(struct v4l2_subdev *sd, const struct sv2_mode *m)
 {
-	/* Window in native pixels: the whole active area when binned. */
-	unsigned int w = m->binned ? SV2_ACTIVE_W : m->width;
-	unsigned int h = m->binned ? SV2_ACTIVE_H : m->height;
-	unsigned int hst = CROP_HST0 + (((SV2_ACTIVE_W - w) / 2) & ~1);
-	unsigned int vst = CROP_VST0 + (((SV2_ACTIVE_H - h) / 2) & ~1);
 	data_type winmode = 0;
 	int ret;
 
 	ret = sensor_read(sd, SV2_WINMODE, &winmode);
 	ret |= sensor_write(sd, SV2_WINMODE, winmode | SV2_WINMODE_CROP);
-	ret |= sv2_write16(sd, SV2_PIX_HST, hst);
-	ret |= sv2_write16(sd, SV2_PIX_HWIDTH, w);
-	ret |= sv2_write16(sd, SV2_PIX_VST, vst);
-	ret |= sv2_write16(sd, SV2_PIX_VWIDTH, h);
+	ret |= sv2_write16(sd, SV2_PIX_HST, sv2_hst(m));
+	ret |= sv2_write16(sd, SV2_PIX_HWIDTH, sv2_mode_win_w(m));
+	ret |= sv2_write16(sd, SV2_PIX_VST, sv2_vst(m));
+	ret |= sv2_write16(sd, SV2_PIX_VWIDTH, sv2_mode_win_h(m));
 	ret |= sensor_write(sd, SV2_ADDMODE, m->binned ? 0x01 : 0x00);
 #ifdef STARVIS2_IMX585
 	/* imx585.c mode tables: ADBIT/MDBIT 12-bit, clamp start per binning */
@@ -668,7 +861,7 @@ static int sensor_reg_init(struct sensor_info *info)
 	static const u8 datarate[] = {0x05, 0x04, 0x03};	/* 891, 1188, 1440 */
 	struct v4l2_subdev *sd = &info->sd;
 	struct sensor_win_size *wsize = info->current_wins;
-	const struct sv2_mode *m = sv2_mode_of(wsize);
+	struct sv2_mode *m = sv2_mode_of(wsize);
 	u8 inck_sel = 0x04;
 	int i, ret;
 
@@ -689,26 +882,42 @@ static int sensor_reg_init(struct sensor_info *info)
 	ret |= sensor_write(sd, SV2_EXTMODE, 0x00);
 	ret |= sensor_write(sd, SV2_XXS_DRV, 0x00);
 	ret |= sensor_write(sd, SV2_XXS_OUTSEL, 0x0a);
-	ret |= sensor_write(sd, SV2_FDG_SEL0, hcg_mode ? 0x01 : 0x00);
 	ret |= sv2_write_window(sd, m);
 	ret |= sensor_write(sd, SV2_DIGITAL_CLAMP, 0x00);
 	if (ret)
 		return -EIO;
+#if SV2_HAS_CLEARHDR
+	sv2_hdr = sv2_hdr_req;
+	if (sv2_hdr) {
+		ret = sv2_write_table(sd, sv2_clearhdr_regs,
+				      ARRAY_SIZE(sv2_clearhdr_regs), "clearhdr");
+		ret |= sensor_write(sd, 0x36e2, min(hdr_blend, 8U));	/* EXP_BK */
+		ret |= sensor_write(sd, 0x3081, min(hdr_gain, 5U));	/* EXP_GAIN */
+		sv2_hcg = false;
+	} else {
+		ret = sv2_write_table(sd, sv2_normal_regs,
+				      ARRAY_SIZE(sv2_normal_regs), "normal");
+	}
+	if (ret)
+		return -EIO;
+#endif
+	sv2_shr_min = sv2_hdr ? SV2_SHR_MIN_HDR : SV2_SHR_MIN;
 
 	info->width = wsize->width;
 	info->height = wsize->height;
-	sv2_base_vts = wsize->vts;
+	sv2_base_vts = wsize->vts * (sv2_hdr ? 2 : 1);
 	sensor_s_exp(sd, info->exp ? info->exp :
 		     ((wsize->vts - SV2_SHR_MIN) * wsize->hts / SV2_HMAX_NOMINAL) << 4);
-	sv2_write_gain_reg(sd, sv2_gain_reg);
+	sv2_write_gain(sd, sv2_gain_reg, sv2_hcg);
 
 	sensor_write(sd, SV2_XMSTA, 0x00);
 	sensor_write(sd, SV2_STANDBY, 0x00);
 	msleep(25);	/* Will's STREAM_DELAY */
 
-	sensor_print("s_fmt %ux%u%s, hmax %u, vmax %u, %u Mbit/s, inck %u\n",
+	sensor_print("s_fmt %ux%u%s%s%s, hmax %u, vmax %u, %u Mbit/s, inck %u, window %u,%u\n",
 		     wsize->width, wsize->height, m->binned ? " binned" : "",
-		     sv2_hmax, sv2_vts, link_mbps, inck);
+		     m->roi ? " roi" : "", sv2_hdr ? " clear-hdr" : "", sv2_hmax, sv2_vts, link_mbps, inck,
+		     sv2_hst(m), sv2_vst(m));
 	return 0;
 }
 
@@ -750,6 +959,9 @@ static int sensor_g_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_ANALOGUE_GAIN:
 		ctrl->val = sv2_gain_reg;
 		return 0;
+	case V4L2_CID_SV2_HCG:
+		ctrl->val = sv2_hcg;
+		return 0;
 	}
 	return -EINVAL;
 }
@@ -766,6 +978,30 @@ static int sensor_s_ctrl(struct v4l2_ctrl *ctrl)
 		return sensor_s_exp(sd, ctrl->val);
 	case V4L2_CID_ANALOGUE_GAIN:
 		return sensor_s_analogue_gain(sd, ctrl->val);
+	case V4L2_CID_SV2_CROP_X:
+	case V4L2_CID_SV2_CROP_Y:
+		if (ctrl->id == V4L2_CID_SV2_CROP_X)
+			sv2_crop_x = ctrl->val;
+		else
+			sv2_crop_y = ctrl->val;
+		if (sv2_streaming && info->current_wins)
+			return sv2_write_window_pos(sd, sv2_mode_of(info->current_wins));
+		return 0;
+	case V4L2_CID_WIDE_DYNAMIC_RANGE:
+		if (sv2_streaming)
+			return -EBUSY;
+		sv2_hdr_req = ctrl->val;
+		return 0;
+	case V4L2_CID_SV2_ROI_WIDTH:
+	case V4L2_CID_SV2_ROI_HEIGHT:
+		if (sv2_streaming)
+			return -EBUSY;
+		if (ctrl->id == V4L2_CID_SV2_ROI_WIDTH)
+			SV2_ROI_MODE->width = ctrl->val;
+		else
+			SV2_ROI_MODE->height = ctrl->val;
+		sv2_update_timing();
+		return 0;
 	}
 	return -EINVAL;
 }
@@ -773,6 +1009,35 @@ static int sensor_s_ctrl(struct v4l2_ctrl *ctrl)
 static const struct v4l2_ctrl_ops sensor_ctrl_ops = {
 	.g_volatile_ctrl = sensor_g_ctrl,
 	.s_ctrl = sensor_s_ctrl,
+};
+
+static const struct v4l2_ctrl_config sv2_ctrl_cfgs[] = {
+	{
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_SV2_HCG,
+		.name = "HCG Active", .type = V4L2_CTRL_TYPE_BOOLEAN,
+		.min = 0, .max = 1, .step = 1, .def = 0,
+		.flags = V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_VOLATILE,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_SV2_CROP_X,
+		.name = "Crop X Offset", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = -SV2_ACTIVE_W, .max = SV2_ACTIVE_W, .step = 1, .def = 0,
+		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_SV2_CROP_Y,
+		.name = "Crop Y Offset", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = -SV2_ACTIVE_H, .max = SV2_ACTIVE_H, .step = 1, .def = 0,
+		.flags = V4L2_CTRL_FLAG_EXECUTE_ON_WRITE,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_SV2_ROI_WIDTH,
+		.name = "ROI Width", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = SV2_ROI_MIN_W, .max = SV2_ACTIVE_W,
+		.step = SV2_ROI_STEP_W, .def = SV2_ROI_DEF_W,
+	}, {
+		.ops = &sensor_ctrl_ops, .id = V4L2_CID_SV2_ROI_HEIGHT,
+		.name = "ROI Height", .type = V4L2_CTRL_TYPE_INTEGER,
+		.min = SV2_ROI_MIN_H, .max = SV2_ACTIVE_H,
+		.step = SV2_ROI_STEP_H, .def = SV2_ROI_DEF_H,
+	},
 };
 
 static const struct v4l2_subdev_core_ops sensor_core_ops = {
@@ -815,19 +1080,23 @@ static int sensor_init_controls(struct v4l2_subdev *sd, const struct v4l2_ctrl_o
 	struct sensor_info *info = to_state(sd);
 	struct v4l2_ctrl_handler *handler = &info->handler;
 	struct v4l2_ctrl *ctrl;
-	int ret = 0;
+	int i, ret = 0;
 
-	v4l2_ctrl_handler_init(handler, 3);
+	v4l2_ctrl_handler_init(handler, 4 + ARRAY_SIZE(sv2_ctrl_cfgs));
 	ctrl = v4l2_ctrl_new_std(handler, ops, V4L2_CID_EXPOSURE, SV2_EXP_MIN << 4,
 				 SV2_EXP_LINES_MAX << 4, 1, 1000 << 4);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
-	ctrl = v4l2_ctrl_new_std(handler, ops, V4L2_CID_GAIN, 1 << 4, SV2_GAIN_Q4_MAX, 1, 1 << 4);
+	ctrl = v4l2_ctrl_new_std(handler, ops, V4L2_CID_GAIN, 1 << 4, SV2_GAIN_Q4_MAX_EFF, 1, 1 << 4);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 	ctrl = v4l2_ctrl_new_std(handler, ops, V4L2_CID_ANALOGUE_GAIN, 0, SV2_GAIN_REG_MAX, 1, 0);
 	if (ctrl)
 		ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	for (i = 0; i < ARRAY_SIZE(sv2_ctrl_cfgs); i++)
+		v4l2_ctrl_new_custom(handler, &sv2_ctrl_cfgs[i], NULL);
+	if (SV2_HAS_CLEARHDR)
+		v4l2_ctrl_new_std(handler, ops, V4L2_CID_WIDE_DYNAMIC_RANGE, 0, 1, 1, 0);
 	if (handler->error) {
 		ret = handler->error;
 		v4l2_ctrl_handler_free(handler);
@@ -867,6 +1136,7 @@ static int sensor_probe(struct i2c_client *client)
 	sv2_vts = sv2_base_vts;
 	sv2_hmax = sensor_win_sizes[0].hts;
 	sv2_gain_reg = 0;
+	sv2_hcg = false;
 	return 0;
 }
 
