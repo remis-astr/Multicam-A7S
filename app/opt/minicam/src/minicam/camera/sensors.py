@@ -334,9 +334,11 @@ IMX477 = SensorProfile(
 # read by the sensor's window cropping mode (fewer lines and pixels, hence
 # faster): 1916x1080 (not 1920: the VIN picks a mode by size alone and
 # 1920x1080 is the binned mode; the sensor reads 1920), 1280x720, 640x480.
-# Measured on the IMX585 (2026-10-23, Soho Enterprise module): binned 60 fps
+# Measured on the IMX585 (2026-10-23, Soho Enterprise module, 4 lanes with
+# /etc/modprobe.d/imx585-mipi.conf, readout floor HMAX 480): binned 69 fps
 # (on-chip digital 2x2 average, HMAX a quarter of the native one), native
-# 15 fps, crops 57.8 / 125 / 237 fps; ClearHDR halves them; IMX662 estimated 30 / 63 / 173 fps. Black level 50
+# 30 fps, crops 115 / 191 / 271 fps (2 lanes: 60, 15, 58 / 125 / 237);
+# ClearHDR halves them; IMX662 estimated 30 / 63 / 173 fps. Black level 50
 # in the BLKLEVEL register = 200 in 12-bit = 3200 here. Bayer: the drivers'
 # unflipped RGGB. Light modes first: the default mode is raw_modes[0].
 #
@@ -356,12 +358,13 @@ _STARVIS2_4K_MODES = [
 ]
 
 
-def _starvis2_zone(array: tuple[int, int], hmax_full: int, vmax_full: int) -> SensorZone:
+def _starvis2_zone(array: tuple[int, int], hmax_full: int, vmax_full: int,
+                   hmax_min: int = 550) -> SensorZone:
     return SensorZone(
         array=array, roi_min=(256, 128), roi_max=array, roi_step=(16, 4),
         ctrl_crop=(0x0098290A, 0x0098290B), ctrl_roi=(0x0098290C, 0x0098290D),
         clock_hz=74.25e6, line_clk_per_bit=hmax_full / (array[0] * 12), line_extra=0,
-        line_min=550, vblank=vmax_full - array[1],
+        line_min=hmax_min, vblank=vmax_full - array[1],
     )
 
 
@@ -375,7 +378,8 @@ IMX585 = SensorProfile(
     gain_max=374.0,
     dtoverlay="imx585,2lane",
     black_level=3200,
-    zone=_starvis2_zone((3840, 2160), 2200, 2250),
+    # readout floor HMAX 480 (measured: 450 good, 420 wrong)
+    zone=_starvis2_zone((3840, 2160), 2200, 2250, hmax_min=480),
     hcg_threshold=19.0,
     clear_hdr=True,
 )

@@ -105,6 +105,9 @@ MODULE_LICENSE("GPL");
  * tools/measure_imx585_hcg.py); 0 = unknown, no automatic switch */
 #define SV2_HCG_FACTOR_MILLI	5850
 #define SV2_HAS_CLEARHDR	1
+/* Lowest HMAX of the readout, measured 2026-10-23 (4 lanes): 450 good, 420
+ * and below wrong signal / frame-rate collapse; 480 keeps ~7 % margin */
+#define SV2_HMAX_MIN		480
 #elif defined(STARVIS2_IMX678)
 #define SENSOR_NAME		"imx678_mipi"
 #define SENSOR_LABEL		"IMX678"
@@ -132,6 +135,9 @@ MODULE_LICENSE("GPL");
 #endif
 #ifndef SV2_HAS_CLEARHDR
 #define SV2_HAS_CLEARHDR	0
+#endif
+#ifndef SV2_HMAX_MIN
+#define SV2_HMAX_MIN		550	/* the 4-lane readout limit of Will's tables */
 #endif
 
 /* Window origin of the active area (Will's imx585.c: PIX_HST 8, PIX_VST 12). */
@@ -241,7 +247,7 @@ module_param(isp_ae, bool, 0664);
 MODULE_PARM_DESC(isp_ae, "Accept exposure/gain requests from the ISP 3A; off = manual RAW control only");
 
 static uint vmargin = SV2_VMAX_FULL - SV2_ACTIVE_H;	/* set through timing_ops */
-static uint hmax_min = 550;				/* idem */
+static uint hmax_min = SV2_HMAX_MIN;			/* idem */
 
 /* ------------------------------------------------------------------------
  * Register tables
@@ -469,7 +475,7 @@ MODULE_PARM_DESC(lanes, "MIPI data lanes: 2 (default) or 4 (the A7S connector an
 module_param_cb(vmargin, &sv2_timing_ops, &vmargin, 0664);
 MODULE_PARM_DESC(vmargin, "Crop modes: VMAX = height + vmargin (default: the full frame's blanking)");
 module_param_cb(hmax_min, &sv2_timing_ops, &hmax_min, 0664);
-MODULE_PARM_DESC(hmax_min, "Crop modes: lowest HMAX (default 550, the 4-lane readout limit)");
+MODULE_PARM_DESC(hmax_min, "Crop and binned modes: lowest HMAX, the readout limit (IMX585: 480, measured; others: 550)");
 
 /* ------------------------------------------------------------------------
  * Exposure (see the header): exp_val in Q4 nominal 29.63 us lines.
