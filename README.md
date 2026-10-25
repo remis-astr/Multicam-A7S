@@ -18,6 +18,10 @@ tous les modes, zone capteur, bascule LCG/HCG automatique et ClearHDR. Drivers
 IMX462, IMX678 et IMX662 écrits, pas encore essayés sur la carte. Timelapse allsky avec vidéo MP4, débruitage sur le
 NPU et détection des traînées sur la carte. Mise à jour du 21 octobre :
 détection des traînées et débruitage temporel par réseaux appris, sur le NPU.
+Mise à jour du 25 octobre : traitements du **Live Stack** sur la carte (débruitage NPU, retrait des
+étoiles, nettoyage des résidus, retrait du gradient, correction de la coma et des couleurs des
+étoiles), recomposition des étoiles réglable, carte de forme des étoiles, bouton Pause, tramage de
+l'affichage, compression HDR en étirement manuel.
 
 ---
 
@@ -63,6 +67,8 @@ détection des traînées et débruitage temporel par réseaux appris, sur le NP
 | Photo PNG, galerie photos (PNG, FITS, SER, téléchargement) | Oui |
 | Timelapse (RAW FITS, JPEG, PNG) | Oui (même code que Multicam) |
 | Live Stack, Lucky Stack (flux `/ws/raw`) | Oui |
+| Live Stack : débruitage, retrait des étoiles, nettoyage des résidus, gradient, coma (sur la carte) | Oui (25/10), sur l'empilement affiché ; le FITS reste brut |
+| Live Stack : carte de forme des étoiles (coma, tilt, suivi) | Oui (25/10), mesurée dans le navigateur |
 | Direct avant lancement (Live Stack, Lucky Stack) | Oui, avec l'étirement et les couleurs de la page ; pose et gain visibles |
 | Timelapse allsky : vidéo MP4 en fin de séquence, débruitage NPU, traînées | Oui (moteur AllskyStudio sur la carte) ; StreakNet et débruiteur temporel sur le NPU (21/10) ; classement satellite / avion / météore encore par règles |
 | Rejouer une session enregistrée (traînées + vidéo), réglages vidéo (cadence, qualité, codec, traînée EMA ou rémanence) | Oui (galerie et page Timelapse) |
@@ -190,6 +196,25 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
   en Live Stack, rendu complet du stacker sur le CPU. Quand pose ou gain
   changent, l'étirement est figé pour que le changement se voie ; bouger un
   réglage d'affichage le recale.
+- **Traitements de l'empilement affiché (Live Stack)** : la page envoie la
+  mosaïque empilée à `/npu/stackdn` ; la carte applique dans l'ordre, selon
+  les cases cochées : retrait du **gradient** (`gradient.py`, petit réseau sur
+  l'image réduite par `cv2.dnn`, puis polynôme de degré 3), retrait des
+  **étoiles** (`starless.py`, `npu/starnet.nb`, U-Net appris sur des paires
+  synthétiques ; 133 ms de NPU par tuile 1080p), **nettoyage des résidus**
+  d'étoiles et des pixels chauds (`residue.py`), **correction de la coma** sur
+  la couche d'étoiles seule (`coma.py` : rouge et bleu réalignés sur le vert
+  zone par zone, puis un filtre de Wiener par zone et par couleur vers la
+  forme ronde de la zone la plus nette), **débruitage** (`stackdn.py`,
+  `npu/stackdn.nb`). La couche d'étoiles revient séparément et la page la
+  recompose à l'affichage (curseurs « Étoiles remises » et « Étirement des
+  étoiles », fusion écran, avant les retouches de couleur) ; en attendant un
+  nouveau résultat, la correction précédente reste appliquée. La
+  déconvolution de la page s'applique alors à la couche d'étoiles seule. La
+  **carte de forme** (`web/star_shape.js`) superpose à l'aperçu la forme
+  moyenne des étoiles par zone (allongement, queue de coma, taille, centre
+  optique). Environ 1 à 5 s par aperçu selon les options, sur le CPU et le NPU
+  de la carte.
 - **Allsky** (`minicam/allsky/`) : modèles appris dans `npu/allsky` du dépôt
   de travail A7S, sur de vraies nuits IMX327, exécutés sur le NPU par ctypes
   sur `libNBGlinker.so` du système (`npu.py`, tuiles au-delà de 1080p) :
@@ -232,7 +257,7 @@ app/                         application (installée dans /opt/minicam)
   opt/minicam/native/        rendu de l'aperçu en Halide (develop_gen.cpp, build.sh)
   opt/minicam/web/           interface web de Multicam (adaptée : page Système, balance des blancs)
   opt/minicam/allsky/        moteur AllskyStudio (copie de allsky_app.py)
-  opt/minicam/npu/           modèles NBG pour le NPU (StreakNet, débruiteur temporel, DnCNN)
+  opt/minicam/npu/           modèles pour le NPU (StreakNet, débruiteurs, retrait des étoiles) et gradnet.onnx (CPU)
 driver/install.sh            installe tous les drivers (DKMS) et les overlays (désactivés)
 driver/imx327/               imx327_mipi + imx462_mipi + en-têtes du VIN (bsp/)
 driver/starvis2/             imx585_mipi, imx678_mipi, imx662_mipi (code commun starvis2_mipi.c)

@@ -834,7 +834,9 @@ export class DsoStacker {
         this.prior = null;
         this.count = 0;
         this.sigmaRaw = null;     // bruit d'un pixel brut (ADU) pour les pixels chauds
-        this.noise1 = null;       // bruit d'une pose par case de la cellule Bayer (0–1), débruiteur NPU
+        this.noise1 = null;       // bruit de la référence par case de la cellule Bayer (0–1), débruiteur NPU
+        this.noiseW = 0;          // Σ poids et Σ (poids · bruit relatif)² des images empilées :
+        this.noiseW2F2 = 0;       // bruit de l'empilement = noise1 · √(Σ w²f²) / Σ w
         this.rowHist = [];        // par plan : décalages de ligne cumulés (part fixe due à la scène)
         this.candidates = [];     // premières images, pour choisir la référence
         this.hfrSeen = [];        // HFR des images mesurées (tri qualité)
@@ -990,7 +992,6 @@ export class DsoStacker {
             }
             planes.push(pl);
         }
-        if (isBayer && !this.noise1) this.noise1 = bayerCellNoise(planes[0], w, h);
         timing.banding = performance.now() - t; t = performance.now();
         const detPlane = this._detectionPlane(planes);
 
@@ -1077,6 +1078,7 @@ export class DsoStacker {
             if (o.align && stars.length < o.minStars)
                 return { ...report, accepted: false, reason: `${stars.length} étoiles (réf.)` };
             this.ref = { stars, bg, sigma, fwhm, hfr, grid: normGrid(det.background) };
+            this.noise1 = isBayer ? bayerCellNoise(planes[0], w, h) : null;
             M = [1, 0, 0, 0, 1, 0];
             Object.assign(report, { inliers: stars.length, rms: 0, dx: 0, dy: 0, rotationDeg: 0, method: 'référence' });
         } else if (!o.align) {
@@ -1156,6 +1158,11 @@ export class DsoStacker {
         }
         timing.drizzle = performance.now() - t;
         this.count++;
+        // bruit de cette image dans la photométrie de la référence, relatif à
+        // celui de la référence (pose, gain, transparence : k et σ)
+        const f = k * sigma / this.ref.sigma;
+        this.noiseW += weight;
+        this.noiseW2F2 += (weight * f) ** 2;
         Object.assign(report, { accepted: true, scale: k, weight, hotPixels, clipped, greenFixed, banding });
 
         // 7. choix de la référence parmi les premières images
@@ -1181,6 +1188,7 @@ export class DsoStacker {
                     + `contre ${cands[0].size.toFixed(2)} px) — réempilement`);
         this._clearAccumulators();
         this.ref = null; this.prior = null; this.count = 0;
+        this.noise1 = null; this.noiseW = 0; this.noiseW2F2 = 0;
         for (const i of [best, ...cands.keys()].filter((v, j, a) => a.indexOf(v) === j))
             await this.addFrame(cands[i].raw, { black: cands[i].black, _replay: true });
         report.reference = best;
@@ -1191,8 +1199,10 @@ export class DsoStacker {
      * photométrie de la référence) ; canal sans échantillon comblé par ses
      * voisins ; alpha = couverture relative (0 = jamais couvert).
      * mosaic : joint aussi la mosaïque empilée (Bayer, w×h, valeur du canal
-     * natif de chaque pixel : entrée du débruiteur NPU) et noise1, bruit
-     * d'une pose par case de la cellule (bayerCellNoise).
+     * natif de chaque pixel : entrée du débruiteur NPU) et noise, bruit de
+     * l'empilement par case de la cellule (bruit de la référence,
+     * bayerCellNoise, combiné selon les poids et le bruit relatif de chaque
+     * image : reste juste quand la pose ou le gain changent en cours de route).
      */
     async snapshot({ mosaic = false } = {}) {
         const n = this.w * this.h, { w, h } = this;
@@ -1220,8 +1230,9 @@ export class DsoStacker {
         });
         if (this.layout === 'bayer') {
             const { out, mos } = demosaicBlend(acc, w, h, this.cmap, wTyp);
+            const fac = this.noiseW > 0 ? Math.sqrt(this.noiseW2F2) / this.noiseW : 0;
             return { data: out, width: w, height: h, count: this.count, bayer: this.bayer,
-                     ...(mosaic ? { mosaic: mos, noise1: this.noise1 } : {}) };
+                     ...(mosaic ? { mosaic: mos, noise: this.noise1 && fac > 0 ? this.noise1.map((v) => v * fac) : null } : {}) };
         }
         return { data: planesBlend(acc, w, h, this.layout === 'mono'), width: w, height: h, count: this.count };
     }

@@ -38,6 +38,9 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
     <button id="btn-start" class="btn-primary">
       <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg>Démarrer
     </button>
+    <button id="btn-pause" class="hidden" title="Suspend l'empilement : le stack reste affiché, étirement, traitements, pose et gain restent réglables ; Reprendre continue le même stack (images ignorées le temps que le capteur applique une nouvelle pose ou un nouveau gain)">
+      <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg><span>Pause</span>
+    </button>
     <button id="btn-stop" class="btn-danger hidden">
       <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>Arrêter
     </button>
@@ -105,7 +108,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           </select>
         </div>
         <div class="field">
-          <label for="preselect-select" title="Le Pi mesure la netteté de chaque image et n'envoie que les meilleures : la liaison (Wi-Fi surtout) ne transporte plus les images rejetées, le capteur peut tourner plus vite qu'elle. Utile quand la liaison limite le débit ; une image écartée par le Pi est perdue.">Présélection Pi</label>
+          <label for="preselect-select" title="L'A7S mesure la netteté de chaque image et n'envoie que les meilleures : la liaison (Wi-Fi surtout) ne transporte plus les images rejetées, le capteur peut tourner plus vite qu'elle. Utile quand la liaison limite le débit ; une image écartée par l'A7S est perdue.">Présélection A7S</label>
           <select id="preselect-select">
             <option value="0" selected>Désactivée</option>
             <option value="0.5">50 % envoyées</option>
@@ -142,7 +145,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       <summary>Source</summary>
       <div class="section-body">
         <div class="field wide">
-          <label for="ser-file" title="Rejoue un fichier SER ou une vidéo MP4/MOV (H.264) locale à la place de la caméra (lu dans le navigateur, rien n'est envoyé au Pi)">Fichier SER / MP4 <span class="hint">à la place de la caméra</span></label>
+          <label for="ser-file" title="Rejoue un fichier SER ou une vidéo MP4/MOV (H.264) locale à la place de la caméra (lu dans le navigateur, rien n'est envoyé à l'A7S)">Fichier SER / MP4 <span class="hint">à la place de la caméra</span></label>
           <div style="display:flex;gap:6px;align-items:center;min-width:0;">
             <input type="file" id="ser-file" accept=".ser,.mp4,.mov,.m4v">
             <button id="ser-clear" class="hidden" title="Revenir à la caméra" aria-label="Revenir à la caméra">✕</button>
@@ -156,7 +159,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           </div>
         </div>
         <div id="mp4-info" class="note hidden"></div>
-        <p class="note">Un fichier est lu dans le navigateur : rien n'est envoyé au Pi.</p>
+        <p class="note">Un fichier est lu dans le navigateur : rien n'est envoyé à l'A7S.</p>
       </div>
     </details>
   </aside>
@@ -262,7 +265,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <span class="range-val" id="stretch-hi-val">99.9 %</span>
         </div>
         <div class="slider">
-          <label for="stretch-gamma" title="Appliqué après l'étirement. Au-dessus de 1, les tons moyens s'assombrissent : les bandes et les détails d'une planète claire ressortent (l'ISP du Pi fait l'inverse, gamma ≈ 0,45). 1 = linéaire.">Gamma <span class="hint">&gt; 1 : moins clair</span></label>
+          <label for="stretch-gamma" title="Appliqué après l'étirement. Au-dessus de 1, les tons moyens s'assombrissent : les bandes et les détails d'une planète claire ressortent (l'ISP de l'A7S fait l'inverse, gamma ≈ 0,45). 1 = linéaire.">Gamma <span class="hint">&gt; 1 : moins clair</span></label>
           <input type="range" id="stretch-gamma" min="0.5" max="3" step="0.05" value="1">
           <span class="range-val" id="stretch-gamma-val">1.00</span>
         </div>
@@ -333,7 +336,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
   <span data-status="rate">Cadence <b>—</b></span>
   <span class="spacer"></span>
   <span data-status="gpu">Calcul <b>—</b></span>
-  <span data-status="pi-temp">Pi <b>—</b></span>
+  <span data-status="pi-temp">A7S <b>—</b></span>
   <span data-status="pi-power">Alimentation <b>—</b></span>
 </footer>
 
@@ -495,6 +498,32 @@ btnSerClear.addEventListener('click', () => {
 });
 
 let stacker   = null;
+
+// Pause : l'empilement s'arrête, le stack et les réglages restent actifs ;
+// pose ou gain changés pendant la pause -> images ignorées à la reprise
+const btnPause = document.getElementById('btn-pause');
+let pauseChanged = false, statusBeforePause = null;
+function showPause() {
+    const p = !!stacker?.paused;
+    btnPause.querySelector('svg').innerHTML = p ? '<path d="M7 4l13 8-13 8z"/>'
+        : '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>';
+    btnPause.querySelector('span').textContent = p ? 'Reprendre' : 'Pause';
+    btnPause.classList.toggle('btn-primary', p);
+}
+btnPause.addEventListener('click', () => {
+    if (!stacker) return;
+    if (!stacker.paused) {
+        stacker.pause();
+        pauseChanged = false;
+        statusBeforePause = { cls: elStatus.className, text: elStatus.textContent };
+        elStatus.className = 'badge connecting';
+        elStatus.textContent = 'En pause';
+    } else {
+        stacker.resume({ flush: pauseChanged ? 3 : 0 });
+        if (statusBeforePause) { elStatus.className = statusBeforePause.cls; elStatus.textContent = statusBeforePause.text; }
+    }
+    showPause();
+});
 // Dernier stack arrêté : reste affiché et réglable (ondelettes, étirement, export).
 let lastStacker = null;
 // Direct avant lancement : rendu par un stacker non démarré (liveView), qui
@@ -553,10 +582,12 @@ ctrlWs.connect();
 elGain.addEventListener('change', () => {
     if (elSync.checked) ctrlWs.setGain(parseFloat(elGain.value));
     if (stacker) stacker.flush(3);
+    if (stacker?.paused) pauseChanged = true;
 });
 elExpo.addEventListener('change', () => {
     if (elSync.checked) ctrlWs.setExposure(parseFloat(elExpo.value));
     if (stacker) stacker.flush(3);
+    if (stacker?.paused) pauseChanged = true;
 });
 
 // Sélection : fenêtre glissante (curseur %) ou pool élite (curseur taille)
@@ -673,12 +704,12 @@ elCompression.addEventListener('change', () => stacker?.setCompression(elCompres
 const elPreselect = document.getElementById('preselect-select');
 elPreselect.addEventListener('change', () => stacker?.setPreselect(parseFloat(elPreselect.value)));
 
-// « Pi : envoyées / capturées » quand la présélection est active
+// « A7S : envoyées / capturées » quand la présélection est active
 function preselLine() {
     const m = view()?.lastMeta;
     if (!m?.presel_analyzed) return '';
     const skipped = m.presel_skipped ? `, ${m.presel_skipped} non analysées` : '';
-    return `\nPi : ${m.presel_sent} envoyées / ${m.presel_analyzed} analysées${skipped} (garde ${Math.round(m.presel_keep * 100)} %)`;
+    return `\nA7S : ${m.presel_sent} envoyées / ${m.presel_analyzed} analysées${skipped} (garde ${Math.round(m.presel_keep * 100)} %)`;
 }
 
 function updateRawRows() {
@@ -923,6 +954,7 @@ btnStart.addEventListener('click', async () => {
     }
     btnStart.classList.add('hidden');
     btnStop.classList.remove('hidden');
+    btnPause.classList.remove('hidden');
     btnReset.disabled    = true;
     btnSavePng.disabled  = true;
     btnSaveFits.disabled = true;
@@ -964,7 +996,7 @@ btnStart.addEventListener('click', async () => {
             discWhite:        true,
             ...postValues(),
             postLive:         elPostLive.checked,
-            // Pas de cadence fixe : le Pi envoie au maximum, régulé par un
+            // Pas de cadence fixe : l'A7S envoie au maximum, régulé par un
             // buffer de 8 images (aucune image perdue en Lucky Stack).
             flowCredits:      8,
         },
@@ -1081,6 +1113,8 @@ function _resetUI() {
     elMp4Scale.disabled = elMp4Crop.disabled = false;
     btnStart.classList.remove('hidden');
     btnStop.classList.add('hidden');
+    btnPause.classList.add('hidden');
+    showPause();
     btnReset.disabled = false;
 }
 

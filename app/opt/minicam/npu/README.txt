@@ -10,3 +10,10 @@ StreakNet et le débruiteur temporel ont été appris le 21/10/2026 sur des nuit
 - stackdn.nb : débruiteur d'empilement v2 (U-Net Noise2Noise, 4 plans Bayer R G1 G2 B, entrée 4×544×960
   int16 virgule fixe fl = 10 ; 191 ms par tuile 1080p, chaîne complète 0,36 s), appris le 22/10/2026 sur
   des séances au télescope (IMX327, IMX477). Page Live Stack : empilement affiché seulement.
+- starnet.nb : retrait des étoiles v6 (U-Net, 4 plans Bayer, entrée 4×544×960 int16 virgule fixe fl = 10),
+  appris le 25/10/2026 depuis zéro sur des paires synthétiques (banque de PSF optiques, galaxies et nébuleuses
+  filamenteuses à garder, ciels entièrement synthétiques, lueur des étoiles non résolues retirée) ; exact sur le
+  NPU (138 ms par tuile, chaîne ≈ 0,3 s en 1080p). Page Live Stack : « Retirer les étoiles ».
+- gradnet.onnx : retrait du gradient v1 (U-Net sur l'image réduite 4×144×256, unités du ciel compressées),
+  appris le 24/10/2026 (fond sans objets étendus faibles, puis polynôme de degré 3) ; calculé sur le CPU par
+  cv2.dnn (≈ 70 ms, chaîne 0,25 s en 1080p, ≈ 1 s en 12 Mpx), pas de NBG. Page Live Stack : « Retirer le gradient ».

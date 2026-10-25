@@ -8,7 +8,7 @@
  *                                                             → stack-stars-done { requestId, report }
  *   set-stars-options { options }  réglages modifiables en cours d'empilement (tri qualité)
  *   get-stack-snapshot { mosaic? } (mode étoiles actif)      → stack-snapshot-complete
- *       (mosaic : + mosaicBuffer, noise1, bayer, pour le débruiteur NPU)
+ *       (mosaic : + mosaicBuffer, noise, bayer, pour le débruiteur NPU)
  *   cleanup                                                  → libère, puis traitement habituel
  *
  * handleDsoMessage() renvoie true si le message est traité ici.
@@ -60,7 +60,7 @@ export async function handleDsoMessage(data, { forceCpu = false } = {}) {
     if (type === 'get-stack-snapshot' && dso) {
         try {
             const snap = await dso.snapshot({ mosaic: !!data.mosaic });
-            const extra = snap.mosaic ? { mosaicBuffer: snap.mosaic.buffer, noise1: snap.noise1, bayer: snap.bayer } : {};
+            const extra = snap.mosaic ? { mosaicBuffer: snap.mosaic.buffer, noise: snap.noise, bayer: snap.bayer } : {};
             self.postMessage({ type: 'stack-snapshot-complete', float32Buffer: snap.data.buffer,
                                width: snap.width, height: snap.height, count: snap.count, ...extra },
                              snap.mosaic ? [snap.data.buffer, snap.mosaic.buffer] : [snap.data.buffer]);

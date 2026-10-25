@@ -192,7 +192,11 @@ export function curveLum(I, w, h, beta) {
     for (let i = 0; i < LN; i++) lut[i] = Math.asinh(beta * i / (LN - 1)) / ab;
     for (let i = 0; i < n; i++) {
         const x = Ig[i];
-        fI[i] = x <= 0 ? 0 : x < 1 ? lut[(x * (LN - 1) + 0.5) | 0] : Math.asinh(beta * x) / ab;
+        if (x <= 0) { fI[i] = 0; continue; }
+        if (x >= 1) { fI[i] = Math.asinh(beta * x) / ab; continue; }
+        // interpolée : au pied d'une courbe forte, une case vaut plus d'un niveau 8 bits
+        const u = x * (LN - 1), k = u | 0, f = u - k;
+        fI[i] = k + 1 < LN ? lut[k] + f * (lut[k + 1] - lut[k]) : lut[k];
     }
     return { Ig, fI };
 }
@@ -226,6 +230,23 @@ export function localContrastLum(fI, w, h, a, opts = {}) {
     }
     return out;
 }
+
+/**
+ * Tramage avant l'arrondi en 8 bits (canvas, PNG) : bruit triangulaire de
+ * ±1 niveau (σ 0,41), sans biais, motif fixe (pas de scintillement d'un rendu
+ * à l'autre). Sans lui, un dégradé lisse qui ne couvre que quelques niveaux
+ * (empilement profond, débruitage NPU : le bruit ne trame plus) se découpe en
+ * plateaux — postérisation. ditherAt(i) : pixel i, canal par décalage.
+ */
+const DITHER_N = 1 << 16;
+export const DITHER = (() => {
+    const d = new Float32Array(DITHER_N);
+    let s = 0x2545f491;
+    const rnd = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return (s >>> 0) / 4294967296; };
+    for (let i = 0; i < DITHER_N; i++) d[i] = rnd() - rnd();
+    return d;
+})();
+export const ditherAt = (i) => DITHER[i & (DITHER_N - 1)];
 
 /**
  * Couleur : les trois canaux normalisés multipliés par le même facteur
@@ -291,9 +312,10 @@ export function composeRender(rgba, w, h, p, Ig, fI, out,
             }
             const mx = Math.max(r, g, b);
             if (mx > 1) { r /= mx; g /= mx; b /= mx; }   // hors gamut : teinte conservée
-            out[j]     = r > 0 ? r * 255 + 0.5 : 0;
-            out[j + 1] = g > 0 ? g * 255 + 0.5 : 0;
-            out[j + 2] = b > 0 ? b * 255 + 0.5 : 0;
+            // tramage (ditherAt) : canaux décalés dans la table, pas de grain coloré corrélé
+            out[j]     = r > 0 ? r * 255 + 0.5 + DITHER[j & 0xffff] : 0;
+            out[j + 1] = g > 0 ? g * 255 + 0.5 + DITHER[(j + 1) & 0xffff] : 0;
+            out[j + 2] = b > 0 ? b * 255 + 0.5 + DITHER[(j + 2) & 0xffff] : 0;
             out[j + 3] = 255;
         }
     }

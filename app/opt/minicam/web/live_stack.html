@@ -37,6 +37,9 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
     <button id="btn-start" class="btn-primary">
       <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg>Démarrer
     </button>
+    <button id="btn-pause" class="hidden" title="Suspend l'empilement : le stack reste affiché, étirement, traitements, pose et gain restent réglables ; Reprendre continue le même stack (images ignorées le temps que le capteur applique une nouvelle pose ou un nouveau gain)">
+      <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg><span>Pause</span>
+    </button>
     <button id="btn-stop" class="btn-danger hidden">
       <svg class="icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>Arrêter
     </button>
@@ -114,13 +117,13 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       <summary>Source</summary>
       <div class="section-body">
         <div class="field wide">
-          <label for="dng-files" title="Rejoue une série de fichiers locaux (DNG rpicam-still, FITS brut Bayer, mono ou RGB) à la place de la caméra (lus dans le navigateur, rien n'est envoyé au Pi)">Fichiers DNG / FITS <span class="hint">à la place de la caméra</span></label>
+          <label for="dng-files" title="Rejoue une série de fichiers locaux (DNG rpicam-still, FITS brut Bayer, mono ou RGB) à la place de la caméra (lus dans le navigateur, rien n'est envoyé à l'A7S)">Fichiers DNG / FITS <span class="hint">à la place de la caméra</span></label>
           <div style="display:flex;gap:6px;align-items:center;min-width:0;">
             <input type="file" id="dng-files" accept=".dng,.fit,.fits,.fts" multiple>
             <button id="dng-clear" class="hidden" title="Revenir à la caméra" aria-label="Revenir à la caméra">✕</button>
           </div>
         </div>
-        <p class="note">Les fichiers sont lus dans le navigateur : rien n'est envoyé au Pi.</p>
+        <p class="note">Les fichiers sont lus dans le navigateur : rien n'est envoyé à l'A7S.</p>
       </div>
     </details>
   </aside>
@@ -130,6 +133,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
     <div class="viewport" id="preview-box">
       <canvas id="stack-canvas"></canvas>
       <canvas id="live-canvas" hidden></canvas>
+      <canvas id="shape-canvas" style="position:absolute;margin:0;pointer-events:none;z-index:1;" hidden></canvas>
       <span id="live-chip" class="view-chip" style="position:absolute;left:12px;bottom:12px;z-index:2;max-width:calc(100% - 24px);" hidden></span>
       <span id="preview-placeholder" class="placeholder">En attente d'images…</span>
       <div class="view-banner">
@@ -234,7 +238,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 
         <div class="group-title">Finition</div>
         <div id="fx-manual" class="hidden" style="display:flex;flex-direction:column;gap:6px;">
-          <p class="note">La finition agit sur l'étirement Auto (luminance à couleurs préservées) : elle n'est pas disponible en mode Manuel.</p>
+          <p class="note">La finition agit sur l'étirement Auto (luminance à couleurs préservées) ; en mode Manuel, seule la compression HDR est disponible.</p>
           <div class="button-pair"><button id="btn-fx-auto" title="Passe l'étirement en mode Auto ; les réglages Manuel sont conservés">Passer en Auto</button></div>
         </div>
         <div id="fx-group" style="display:flex;flex-direction:column;gap:8px;">
@@ -290,12 +294,46 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
         <div id="fx-status" class="note">Aucune finition active.</div>
 
-        <div class="group-title">Débruitage NPU</div>
+        <div class="group-title">NPU de la carte</div>
         <div class="field check">
           <label for="npu-on" title="Débruite le stack affiché sur le NPU de la carte (réseau appris sur des séances au télescope, capteurs couleur en RAW) : bruit du fond divisé par 1,5 à 2,5, flux et couleur des étoiles gardés. Recalculé à chaque aperçu ; le FITS reste brut">Débruiter le stack affiché</label>
           <input type="checkbox" id="npu-on">
         </div>
+        <div class="field check">
+          <label for="npu-stars" title="Retire les étoiles du stack affiché sur le NPU de la carte (réseau appris sur des étoiles synthétiques : aigrettes, coma, chromatisme, halos) ; galaxies et nébuleuses gardées. Recalculé à chaque aperçu ; le FITS reste brut">Retirer les étoiles</label>
+          <input type="checkbox" id="npu-stars">
+        </div>
+        <div class="field check" id="star-mix-k">
+          <label for="npu-clean" title="Efface les restes d'étoiles de l'image sans étoiles, sur la carte : petits creux bordés d'un liseré coloré, restes de halo des étoiles brillantes, pixels chauds isolés. Seulement aux positions des étoiles et là où il reste un vrai écart au fond local ; la nébuleuse plus large que l'étoile est gardée (≈ 0,5 s de plus)">Nettoyer les résidus</label>
+          <input type="checkbox" id="npu-clean" checked>
+        </div>
+        <div class="slider" id="star-mix-a">
+          <label for="star-amount" title="Étoiles remises sur l'image sans étoiles (étirée par les réglages de la page) : 0 = image sans étoiles, 100 % = toutes, moins = étoiles réduites. Sans recalcul">Étoiles remises</label>
+          <input type="range" id="star-amount" min="0" max="150" step="5" value="100">
+          <span class="range-val" id="star-amount-val">100 %</span>
+        </div>
+        <div class="slider" id="star-mix-s">
+          <label for="star-stretch" title="Étirement des étoiles remises, rapporté à celui de l'image d'origine : ×1 = étoiles telles qu'avec l'étirement automatique de l'image complète, à gauche plus linéaire (étoiles plus petites, cœurs colorés), à droite plus fort (étoiles faibles visibles, plus grosses). Indépendant de l'étirement de la nébuleuse">Étirement des étoiles</label>
+          <input type="range" id="star-stretch" min="0" max="100" step="1" value="50">
+          <span class="range-val" id="star-stretch-val">×1</span>
+        </div>
+        <div class="slider" id="star-mix-c">
+          <label for="star-coma" title="Corrige la coma (et les autres déformations des étoiles qui varient dans le champ : tilt, astigmatisme), et réaligne le rouge et le bleu sur le vert (chromatisme latéral, dispersion atmosphérique), sur la couche d'étoiles seule, sur la carte : forme des étoiles mesurée par zone (6×4), chaque zone ramenée à la forme ronde de la zone la plus nette. La nébuleuse n'est pas touchée. 0 = désactivé. Recalcul sur la carte à chaque changement (≈ 1 s de plus)">Corriger la coma</label>
+          <input type="range" id="star-coma" min="0" max="100" step="10" value="0">
+          <span class="range-val" id="star-coma-val">non</span>
+        </div>
+        <div class="field check">
+          <label for="npu-grad" title="Retire le gradient du stack affiché (pollution lumineuse, Lune, vignetage) sur la carte : réseau appris à distinguer un gradient d'un objet étendu faible (halo de galaxie, nébulosité), puis surface lisse (polynôme de degré 3). Calcul sur le processeur, en premier. Recalculé à chaque aperçu ; le FITS reste brut">Retirer le gradient</label>
+          <input type="checkbox" id="npu-grad">
+        </div>
         <div id="npu-status" class="note">Désactivé.</div>
+
+        <div class="group-title">Forme des étoiles</div>
+        <div class="field check">
+          <label for="shape-on" title="Superpose à l'aperçu la forme moyenne des étoiles par zone (grille 8×5) : traits jaunes = allongement et son orientation, flèches magenta = queue des étoiles (décalage du barycentre par rapport au cœur, ×40), chiffres verts = taille (px), croix = centre optique estimé. Coma : flèches vers l'extérieur, plus longues aux bords ; tilt : un côté plus gros ; suivi : traits parallèles partout. Mesuré dans le navigateur à chaque aperçu, rien n'est modifié dans l'image">Carte de forme</label>
+          <input type="checkbox" id="shape-on">
+        </div>
+        <div id="shape-status" class="note">Désactivée.</div>
 
         <div class="group-title">Déconvolution</div>
         <div class="field check">
@@ -370,7 +408,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
   <span data-status="rate">Cadence <b>—</b></span>
   <span class="spacer"></span>
   <span data-status="gpu">Calcul <b>—</b></span>
-  <span data-status="pi-temp">Pi <b>—</b></span>
+  <span data-status="pi-temp">A7S <b>—</b></span>
   <span data-status="pi-power">Alimentation <b>—</b></span>
 </footer>
 
@@ -380,6 +418,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 import { initShell } from './ui_shell.js';
 import { HistogramStrip, StatusBar } from './ui_widgets.js';
 import { StreamingStacker } from './stacker.js';
+import { measureShapeMap, drawShapeMap, describeShapeMap } from './star_shape.js';
 import { LivePreview } from './lucky_live.js';
 import { DngFileSource } from './dng_file_source.js';
 import { FitsFileSource } from './fits_file_source.js';
@@ -417,6 +456,32 @@ const elSeqLabel     = document.getElementById('seq-progress-label');
 const elSeqStatus    = document.getElementById('seq-status');
 
 let stacker     = null;
+
+// Pause : l'empilement s'arrête, le stack et les réglages restent actifs ;
+// pose ou gain changés pendant la pause -> images ignorées à la reprise
+const btnPause = document.getElementById('btn-pause');
+let pauseChanged = false, statusBeforePause = null;
+function showPause() {
+    const p = !!stacker?.paused;
+    btnPause.querySelector('svg').innerHTML = p ? '<path d="M7 4l13 8-13 8z"/>'
+        : '<rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/>';
+    btnPause.querySelector('span').textContent = p ? 'Reprendre' : 'Pause';
+    btnPause.classList.toggle('btn-primary', p);
+}
+btnPause.addEventListener('click', () => {
+    if (!stacker) return;
+    if (!stacker.paused) {
+        stacker.pause();
+        pauseChanged = false;
+        statusBeforePause = { cls: elStatus.className, text: elStatus.textContent };
+        elStatus.className = 'badge connecting';
+        elStatus.textContent = 'En pause';
+    } else {
+        stacker.resume({ flush: pauseChanged ? 3 : 0 });
+        if (statusBeforePause) { elStatus.className = statusBeforePause.cls; elStatus.textContent = statusBeforePause.text; }
+    }
+    showPause();
+});
 // Stack arrêté, gardé pour l'affichage : les réglages d'image (étirement,
 // saturation, fond neutre) et les exports restent actifs après ■ Arrêter.
 let lastStacker = null;
@@ -576,27 +641,96 @@ const elDeconvOn = document.getElementById('deconv-on'), btnDeconv = document.ge
 const elDeconvStatus = document.getElementById('deconv-status');
 // Débruitage NPU de l'empilement affiché (route /npu/stackdn de la carte)
 const elNpuOn = document.getElementById('npu-on'), elNpuStatus = document.getElementById('npu-status');
+const elNpuStars = document.getElementById('npu-stars'), elNpuGrad = document.getElementById('npu-grad');
 try { elNpuOn.checked = localStorage.getItem('live.npuOn') === '1'; } catch {}
-let npuAvailable = null;
-fetch('/npu/stackdn').then((r) => r.json()).then((j) => { npuAvailable = !!j.available; showNpuState(); })
-    .catch(() => { npuAvailable = false; showNpuState(); });
+try { elNpuStars.checked = localStorage.getItem('live.npuStars') === '1'; } catch {}
+try { elNpuGrad.checked = localStorage.getItem('live.npuGrad') === '1'; } catch {}
+let npuAvailable = null, starsAvailable = null, gradAvailable = null;
+fetch('/npu/stackdn').then((r) => r.json()).then((j) => {
+    npuAvailable = !!j.available; starsAvailable = !!j.starless; gradAvailable = !!j.gradient; showNpuState();
+}).catch(() => { npuAvailable = starsAvailable = gradAvailable = false; showNpuState(); });
 function showNpuState() {
     elNpuOn.disabled = npuAvailable === false;
-    if (npuAvailable === false) { elNpuStatus.textContent = 'Modèle absent de la carte (opt/minicam/npu/stackdn.nb).'; return; }
+    elNpuStars.disabled = starsAvailable === false;
+    elNpuGrad.disabled = gradAvailable === false;
+    if (npuAvailable === false && starsAvailable === false && gradAvailable === false) {
+        elNpuStatus.textContent = 'Modèles absents de la carte (opt/minicam/npu/).'; return;
+    }
     const v = view(), st = v?.npuState ?? (elNpuOn.checked ? 'stale' : 'off'), i = v?.npuInfo;
     elNpuStatus.textContent = {
         off: 'Désactivé.',
         unavailable: 'Seulement pour un capteur couleur en RAW (mosaïque Bayer).',
-        busy: 'Débruitage en cours sur le NPU…',
+        busy: 'Calcul en cours sur la carte…',
         stale: 'En attente du prochain aperçu.',
         error: `Erreur : ${i?.error ?? '?'}`,
-        ready: i?.ms ? `Débruité : NPU ${i.ms.npu} ms, CPU carte ${i.ms.cpu_avant + i.ms.cpu_apres} ms, `
-                       + `total ${(i.totalMs / 1000).toFixed(1)} s (transfert compris).` : 'Débruité.',
+        ready: (() => {
+            const parts = [];
+            if (i?.gradient) parts.push(i.gradient.ignore ? 'gradient ignoré (ciel nul)'
+                : `gradient ${(100 * i.gradient.amplitude).toFixed(0)} % du ciel retiré`);
+            if (i?.starless?.ms) parts.push(`étoiles NPU ${i.starless.ms.npu} ms`);
+            if (i?.clean) parts.push(`résidus nettoyés (${i.clean.pixels} % des pixels, ${i.clean.ms} ms)`);
+            if (i?.coma) parts.push(i.coma.applied ? `coma corrigée (${i.coma.stars} étoiles mesurées${i.coma.chroma?.applied ? ', couleurs réalignées' : ''}, ${i.coma.ms} ms)`
+                                                   : `coma non corrigée : ${i.coma.reason}`);
+            if (i?.ms) parts.push(`débruitage NPU ${i.ms.npu} ms`);
+            return parts.length ? `Fait : ${parts.join(', ')}, total ${(i.totalMs / 1000).toFixed(1)} s (transfert compris).` : 'Fait.';
+        })(),
     }[st] ?? st;
 }
 elNpuOn.addEventListener('change', () => {
     try { localStorage.setItem('live.npuOn', elNpuOn.checked ? '1' : '0'); } catch {}
     view()?.setNpuDenoise(elNpuOn.checked);
+    showNpuState();
+});
+elNpuStars.addEventListener('change', () => {
+    try { localStorage.setItem('live.npuStars', elNpuStars.checked ? '1' : '0'); } catch {}
+    view()?.setNpuStarless(elNpuStars.checked);
+    showNpuState();
+});
+// Carte de forme des étoiles (star_shape.js) : mesurée sur le dernier aperçu,
+// au plus une fois par seconde, dessinée sur un canevas posé sur l'aperçu
+const elShapeOn = document.getElementById('shape-on'), elShapeStatus = document.getElementById('shape-status');
+const shapeCanvas = document.getElementById('shape-canvas');
+try { elShapeOn.checked = localStorage.getItem('live.shapeOn') === '1'; } catch {}
+let shapeSnap = null, shapeMap = null, shapeBusyUntil = 0, shapeTimer = null;
+function placeShape() {
+    const target = liveShown ? liveCanvas : canvas;
+    const show = elShapeOn.checked && !!shapeMap && !target.hidden && target.clientWidth > 0;
+    shapeCanvas.hidden = !show;
+    if (!show) return;
+    Object.assign(shapeCanvas.style, { left: `${target.offsetLeft}px`, top: `${target.offsetTop}px`,
+                                       width: `${target.clientWidth}px`, height: `${target.clientHeight}px` });
+}
+function updateShape() {
+    if (!elShapeOn.checked) { shapeMap = null; placeShape(); elShapeStatus.textContent = 'Désactivée.'; return; }
+    const snap = view()?.shapeSource;          // image recomposée (coma corrigée) avec le retrait des étoiles
+    if (!snap?.data) { shapeMap = null; placeShape(); elShapeStatus.textContent = 'En attente d’un aperçu.'; return; }
+    if (snap === shapeSnap) { placeShape(); return; }
+    const now = performance.now();
+    if (now < shapeBusyUntil) {           // regroupe les aperçus rapprochés (direct)
+        clearTimeout(shapeTimer);
+        shapeTimer = setTimeout(updateShape, shapeBusyUntil - now);
+        return;
+    }
+    shapeSnap = snap;
+    const rgba = snap.data.length === 4 * snap.width * snap.height ? snap.data : null;
+    if (!rgba) { elShapeStatus.textContent = 'Image non mesurable (format).'; return; }
+    shapeMap = measureShapeMap(rgba, snap.width, snap.height);
+    shapeBusyUntil = performance.now() + Math.max(1000, 3 * shapeMap.ms);
+    drawShapeMap(shapeCanvas, shapeMap);
+    elShapeStatus.textContent = describeShapeMap(shapeMap);
+    placeShape();
+}
+elShapeOn.addEventListener('change', () => {
+    try { localStorage.setItem('live.shapeOn', elShapeOn.checked ? '1' : '0'); } catch {}
+    shapeSnap = null;
+    updateShape();
+});
+new ResizeObserver(placeShape).observe(canvas);
+new ResizeObserver(placeShape).observe(document.getElementById('live-canvas'));
+document.getElementById('btn-zoom').addEventListener('click', () => requestAnimationFrame(placeShape));
+elNpuGrad.addEventListener('change', () => {
+    try { localStorage.setItem('live.npuGrad', elNpuGrad.checked ? '1' : '0'); } catch {}
+    view()?.setNpuGradient(elNpuGrad.checked);
     showNpuState();
 });
 const dcEl = Object.fromEntries(['iter', 'psf', 'ring', 'noise', 'stars']
@@ -606,6 +740,42 @@ const keep = (el, key) => {
     el.addEventListener('input', () => { try { localStorage.setItem('live.' + key, el.value); } catch {} });
 };
 keep(elObjSat, 'objSat'); keep(elObjThr, 'objThr');
+// Recomposition des étoiles (retrait des étoiles NPU)
+const elStarAmount = document.getElementById('star-amount'), elStarStretch = document.getElementById('star-stretch');
+keep(elStarAmount, 'starAmount'); keep(elStarStretch, 'starStretch2');   // échelle changée le 25/10
+function starMix() {
+    const k = Math.pow(10, (+elStarStretch.value - 50) / 50);
+    document.getElementById('star-amount-val').textContent = `${elStarAmount.value} %`;
+    document.getElementById('star-stretch-val').textContent = `×${k < 1 ? k.toFixed(2) : k.toFixed(1)}`;
+    const on = elNpuStars.checked;
+    for (const id of ['star-mix-k', 'star-mix-a', 'star-mix-s', 'star-mix-c']) document.getElementById(id).style.display = on ? '' : 'none';
+    // « Réduction des étoiles » des finitions : sans objet avec le retrait des étoiles
+    const fxS = document.getElementById('fx-stars-on'), fxA = document.getElementById('fx-stars');
+    fxS.disabled = fxA.disabled = on || document.getElementById('stretch-mode').value !== 'auto';
+    fxS.closest('.field').title = on ? 'Désactivée avec « Retirer les étoiles » : régler « Étoiles remises » à la place' : '';
+    return { amount: +elStarAmount.value / 100, stretch: k };
+}
+for (const el of [elStarAmount, elStarStretch]) el.addEventListener('input', () => view()?.setStarMix(starMix()));
+elNpuStars.addEventListener('change', starMix);
+starMix();
+// Nettoyage des résidus d'étoiles (sur la carte), coché par défaut
+const elNpuClean = document.getElementById('npu-clean');
+try { elNpuClean.checked = localStorage.getItem('live.npuClean') !== '0'; } catch {}
+elNpuClean.addEventListener('change', () => {
+    try { localStorage.setItem('live.npuClean', elNpuClean.checked ? '1' : '0'); } catch {}
+    view()?.setNpuClean(elNpuClean.checked);
+    showNpuState();
+});
+// Correction de la coma (couche d'étoiles, sur la carte) : recalcul au relâchement du curseur
+const elStarComa = document.getElementById('star-coma');
+keep(elStarComa, 'starComa');
+const starComa = () => {
+    document.getElementById('star-coma-val').textContent = +elStarComa.value ? `${elStarComa.value} %` : 'non';
+    return +elStarComa.value / 100;
+};
+elStarComa.addEventListener('input', starComa);
+elStarComa.addEventListener('change', () => { view()?.setNpuComa(starComa()); showNpuState(); });
+starComa();
 for (const [k, el] of Object.entries(dcEl)) keep(el, 'deconv.' + k);
 try { if (localStorage.getItem('live.deconvOn') === '0') elDeconvOn.checked = false; } catch {}
 const objSatOpts = () => ({ amount: parseInt(elObjSat.value) / 100, threshold: parseInt(elObjThr.value) / 100 });
@@ -695,10 +865,12 @@ elRoi.addEventListener('change', () => {
 elGain.addEventListener('change', () => {
     if (elSync.checked) ctrlWs.setGain(parseFloat(elGain.value));
     if (stacker) stacker.flush(3);
+    if (stacker?.paused) pauseChanged = true;
 });
 elExpo.addEventListener('change', () => {
     if (elSync.checked) ctrlWs.setExposure(parseFloat(elExpo.value));
     if (stacker) stacker.flush(3);
+    if (stacker?.paused) pauseChanged = true;
 });
 
 // Range sliders
@@ -833,6 +1005,9 @@ function showFx() {
     for (const row of document.querySelectorAll('.fx-amount'))
         row.classList.toggle('hidden', !fxOn[row.dataset.fx].checked);
     for (const el of [...Object.values(fxOn), ...Object.values(fxAmt)]) el.disabled = !auto;
+    fxOn.hdr.disabled = fxAmt.hdr.disabled = false;      // compression HDR : aussi en étirement manuel
+    // « Réduction des étoiles » : sans objet avec le retrait des étoiles (« Étoiles remises » à la place)
+    if (elNpuStars.checked) fxOn.stars.disabled = fxAmt.stars.disabled = true;
     document.getElementById('fx-manual').classList.toggle('hidden', auto);
     showFxState();
 }
@@ -955,6 +1130,7 @@ function liveHide() {
     canvas.hidden = false;
     histStrip.setSource(canvas);
     btnLive.setAttribute('aria-pressed', 'false');
+    shapeSnap = null; updateShape();
 }
 async function liveSync() {
     const on = liveWanted && !stacker;
@@ -969,7 +1145,7 @@ async function liveSync() {
     if (!liveView) {
         liveView = new StreamingStacker({ mode: 'live', canvas: liveCanvas, options: displayOptions() });
         liveView.setObjectSaturation(objSatOpts());
-        liveView.addEventListener('preview', () => { showTarget(); showFxState(); });
+        liveView.addEventListener('preview', () => { showTarget(); showFxState(); updateShape(); });
         liveView.addEventListener('settings', () => live.relock());
     } else if (!liveShown) {
         applyDisplay(liveView);
@@ -980,6 +1156,7 @@ async function liveSync() {
     elLiveChip.hidden = false;
     histStrip.setSource(liveCanvas);
     placeholder.style.display = 'none';
+    shapeSnap = null; updateShape();
     if (live.running) return;
     elLiveChip.textContent = 'Direct · connexion…';
     try { await live.start(liveSettings()); }
@@ -997,6 +1174,7 @@ liveSync();
 btnStart.addEventListener('click', async () => {
     btnStart.classList.add('hidden');
     btnStop.classList.remove('hidden');
+    btnPause.classList.remove('hidden');
     btnReset.disabled    = true;
     btnSavePng.disabled  = true;
     btnSaveFits.disabled = true;
@@ -1035,10 +1213,16 @@ btnStart.addEventListener('click', async () => {
     stacker.setObjectSaturation(objSatOpts());
     stacker.setDeconvDisplay(deconvDisplay());
     stacker.setNpuDenoise(elNpuOn.checked && npuAvailable !== false);
+    stacker.setNpuStarless(elNpuStars.checked && starsAvailable !== false);
+    stacker.setStarMix(starMix());
+    stacker.setNpuGradient(elNpuGrad.checked && gradAvailable !== false);
+    stacker.setNpuClean(elNpuClean.checked);
+    stacker.setNpuComa(starComa());
     stacker.addEventListener('npu', showNpuState);
     deconvInfo = null;
     showDeconvState();
     stacker.addEventListener('preview', () => {
+        updateShape();
         showDeconvState();
         showTarget();
         showFxState();
@@ -1154,6 +1338,8 @@ btnSaveFits.addEventListener('click', async () => {
 function _resetUI() {
     btnStart.classList.remove('hidden');
     btnStop.classList.add('hidden');
+    btnPause.classList.add('hidden');
+    showPause();
     elDngFiles.disabled = false;
     elAlign.disabled = false;
     elMode.disabled = false;
