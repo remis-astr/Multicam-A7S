@@ -6,6 +6,7 @@ import { autoStretchParams, autoStretchRender, removeGreen8, localContrast8, str
 import { hdrCompress, fxHeavy, FX_DEFAULTS } from './render_fx.js';
 import { applyDeconv } from './deconv.js';
 import { mosaicCorrection } from './dso_stacker.js';
+import { autoCropRect, rectStillCovered, cropSnap, cropPlane, clampRect } from './stack_crop.js';
 
 // Bayer pattern string → integer (OpenCV inverted naming : BG=RGGB, RG=BGGR, ...)
 const BAYER_INT = { RGGB: 0, BGGR: 1, GRBG: 2, GBRG: 3 };
@@ -711,6 +712,11 @@ export class StreamingStacker extends EventTarget {
         // correction RVB liée à un snapshot, ajoutée au rendu seulement
         this._npuOn            = false;   // au moins une opération NPU demandée
         this._npuOps           = { denoise: false, starless: false, gradient: false, coma: 0, clean: true };
+        // recadrage de l'aperçu avant toute la chaîne (stack_crop.js) : 'off' | 'auto' | 'manual'
+        this._cropMode         = 'off';
+        this._cropManual       = null;   // { x, y, w, h } en pixels de l'image entière
+        this._cropAuto         = null;
+        this._fullSnap         = null;   // dernier aperçu entier (avant recadrage)
         this._npuDn            = null;   // { src: snapshot, corr: RGBA float32, stars: RGBA float32 | null }
         // recomposition des étoiles sur l'image sans étoiles étirée : part
         // (0 = sans étoiles, 1 = toutes) et facteur de β de leur étirement
@@ -860,6 +866,8 @@ export class StreamingStacker extends EventTarget {
         this._lastSharpness   = 0;
         this._exposureHist    = [];
         this._lastSnap        = null;
+        this._fullSnap        = null;
+        this._cropAuto        = null;
         this._deconv          = null;   // déconvolution liée à l'ancien stack
         this._npuDn           = null;
         this._autoState       = {};
@@ -1125,6 +1133,55 @@ export class StreamingStacker extends EventTarget {
             && (last !== snap || this._npuDn?.key !== this._npuKey)) this._runNpu(last);
     }
 
+    /**
+     * Recadrage de l'aperçu, appliqué avant toute la chaîne (gradient,
+     * étoiles, débruitage, déconvolution, rendu, FITS) : mode 'off', 'auto'
+     * (plus grand rectangle bien couvert, suivi d'un aperçu à l'autre) ou
+     * 'manual' (rect en pixels de l'image entière). Événement 'crop'.
+     */
+    setCrop({ mode, rect } = {}) {
+        if (mode) this._cropMode = mode;
+        if (rect !== undefined) this._cropManual = rect;
+        if (this._fullSnap) {
+            this._setSnapFromFull(this._fullSnap);
+            this._scheduleRender();
+            if (this._npuOn && this._lastSnap.mosaic) this._runNpu(this._lastSnap);
+        }
+        this.dispatchEvent(new CustomEvent('crop'));
+    }
+
+    /** { mode, rect (null = image entière), fullWidth, fullHeight } ou null sans aperçu. */
+    get cropInfo() {
+        const f = this._fullSnap;
+        return f ? { mode: this._cropMode, rect: this._lastSnap?.crop ?? null, fullWidth: f.width, fullHeight: f.height,
+                     reason: this._cropMode === 'auto' ? this._cropAuto?.reason ?? null : null } : null;
+    }
+
+    _cropRect(full) {
+        const { width: W, height: H } = full;
+        if (this._cropMode === 'manual') return clampRect(this._cropManual, W, H);
+        if (this._cropMode !== 'auto' || full.data.length !== 4 * W * H) return null;
+        // rectangle précédent gardé tant qu'il reste bien couvert et que le
+        // nouveau n'est pas nettement plus grand : la correction de la carte
+        // reste applicable d'un aperçu à l'autre (même taille, même cadre)
+        const auto = autoCropRect(full.data, W, H);
+        let r = auto.rect;
+        const a = this._cropAuto;
+        if (r && a?.r && a.W === W && a.H === H && rectStillCovered(full.data, W, H, a.r)
+            && r.w * r.h < 1.1 * a.r.w * a.r.h) r = a.r;
+        this._cropAuto = { W, H, r, reason: auto.reason };
+        return r;
+    }
+
+    _setSnapFromFull(full) {
+        this._fullSnap = full;
+        const r = this._cropRect(full);
+        const prev = this._lastSnap?.crop ?? null;
+        const same = prev === r || (prev && r && prev.x === r.x && prev.y === r.y && prev.w === r.w && prev.h === r.h);
+        if (!same) this._npuDn = null;          // autre cadre : correction de la carte à refaire
+        this._lastSnap = r ? cropSnap(full, r) : full;
+    }
+
     /** Affichage de la déconvolution : { enabled, antiRing, noiseK, starFrac } (sans recalcul). */
     setDeconvDisplay(o) { this._deconvOpts = o; this._scheduleRender(); }
 
@@ -1275,10 +1332,13 @@ export class StreamingStacker extends EventTarget {
                 if (!data) return;
                 if (data.type === 'stack-snapshot-complete') {
                     this._stackWorker.removeEventListener('message', handler);
+                    const r = this._lastSnap?.crop;
+                    const full = data.float32Buffer ? new Float32Array(data.float32Buffer) : null;
+                    const crop = full && r && r.x + r.w <= data.width && r.y + r.h <= data.height;
                     resolve({
-                        float32Data:  data.float32Buffer ? new Float32Array(data.float32Buffer) : null,
-                        width:        data.width,
-                        height:       data.height,
+                        float32Data:  crop ? cropPlane(full, data.width, r, 4) : full,
+                        width:        crop ? r.w : data.width,
+                        height:       crop ? r.h : data.height,
                         stackedCount: this._stackedCount,
                         totalExpMs:   this._totalExpMs,
                         gainMean:     this._stackedCount > 0 ? this._gainSum / this._stackedCount : 0,
@@ -1849,10 +1909,10 @@ export class StreamingStacker extends EventTarget {
             wk.postMessage({ type: 'get-stack-snapshot', mosaic: this._npuOn });
         });
         if (!snap?.float32Buffer) return;
-        this._lastSnap = { data: new Float32Array(snap.float32Buffer), width: snap.width, height: snap.height,
-                           npuAsked: this._npuOn,
-                           ...(snap.mosaicBuffer ? { mosaic: new Float32Array(snap.mosaicBuffer), noise: snap.noise,
-                                                     bayer: snap.bayer } : {}) };
+        this._setSnapFromFull({ data: new Float32Array(snap.float32Buffer), width: snap.width, height: snap.height,
+                                npuAsked: this._npuOn,
+                                ...(snap.mosaicBuffer ? { mosaic: new Float32Array(snap.mosaicBuffer), noise: snap.noise,
+                                                          bayer: snap.bayer } : {}) });
         this._render();
         if (this._npuOn && this._lastSnap.mosaic) this._runNpu(this._lastSnap);
     }
@@ -1867,6 +1927,7 @@ export class StreamingStacker extends EventTarget {
         // l'étirement du dernier rendu est gardé tel quel (unités absolues),
         // sinon il compenserait le changement et l'image ne bougerait pas.
         this._fixed = lock ? { auto: this.lastAutoStretch, manual: this._lastManual } : null;
+        this._fullSnap = null;
         this._lastSnap = img;
         this._blackLevel = 0;
         this._render();

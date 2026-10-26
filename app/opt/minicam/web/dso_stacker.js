@@ -758,7 +758,7 @@ export function mosaicCorrection(delta, w, h, bayer) {
  * couleurs, pas de grille comme avec un simple flou des voisins — et les
  * deux sont mélangés selon la couverture réelle : w·drizzle + w0·MHC.
  */
-function demosaicBlend(acc, w, h, cmap, wTyp) {
+function demosaicBlend(acc, w, h, cmap, wTyp, wCov = wTyp) {
     const n = w * h;
     // mosaïque : valeur du canal natif (couleur Bayer) de chaque pixel
     const mos = new Float32Array(n);
@@ -791,9 +791,11 @@ function demosaicBlend(acc, w, h, cmap, wTyp) {
             // couverture = canal le mieux couvert : sans dérive entre les
             // images, le vert n'est déposé qu'aux sites G (le poids du seul
             // vert laissait les sites R et B à 0, peints en noir — damier —
-            // par l'étirement auto, qui traite alpha 0 comme jamais couvert)
-            out[4 * p + 3] = Math.min(1, Math.max(acc[6 * p + 3] / wTyp[0], acc[6 * p + 4] / wTyp[1],
-                                                  acc[6 * p + 5] / wTyp[2]));
+            // par l'étirement auto, qui traite alpha 0 comme jamais couvert) ;
+            // rapportée aux pixels les mieux couverts : 0,5 = moitié des images
+            // (recadrage automatique, stack_crop.js)
+            out[4 * p + 3] = Math.min(1, Math.max(acc[6 * p + 3] / wCov[0], acc[6 * p + 4] / wCov[1],
+                                                  acc[6 * p + 5] / wCov[2]));
         }
     }
     return { out, mos };
@@ -1284,14 +1286,18 @@ export class DsoStacker {
         } else {
             acc = this.acc;
         }
-        // poids typique par canal (médiane des pixels couverts)
-        const wTyp = [0, 1, 2].map((c) => {
+        // poids typique par canal (médiane des pixels couverts) et poids des
+        // pixels les mieux couverts (98e centile) : référence de la couverture
+        const wTyp = [], wCov = [];
+        for (let c = 0; c < 3; c++) {
             const v = [];
             for (let i = 0; i < n; i += 97) if (acc[6 * i + 3 + c] > 0) v.push(acc[6 * i + 3 + c]);
-            return median(v) || 1;
-        });
+            v.sort((a, b) => a - b);
+            wTyp.push(median(v) || 1);
+            wCov.push(v.length ? v[Math.floor(0.98 * (v.length - 1))] : 1);
+        }
         if (this.layout === 'bayer') {
-            const { out, mos } = demosaicBlend(acc, w, h, this.cmap, wTyp);
+            const { out, mos } = demosaicBlend(acc, w, h, this.cmap, wTyp, wCov);
             const fac = this.noiseW > 0 ? Math.sqrt(this.noiseW2F2) / this.noiseW : 0;
             return { data: out, width: w, height: h, count: this.count, bayer: this.bayer,
                      ...(mosaic ? { mosaic: mos, noise: this.noise1 && fac > 0 ? this.noise1.map((v) => v * fac) : null } : {}) };

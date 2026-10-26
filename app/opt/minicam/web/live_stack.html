@@ -294,6 +294,20 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
         <div id="fx-status" class="note">Aucune finition active.</div>
 
+        <div class="group-title">Recadrage</div>
+        <div class="field">
+          <label for="crop-mode" title="Recadre le stack affiché avant tout le reste (gradient, étoiles, débruitage, déconvolution, PNG et FITS enregistrés). Les bords couverts par peu d'images (dérive, dithering, séances de plusieurs nuits) sont plus bruités et d'un autre fond : ils faussent le retrait du gradient sur toute l'image. Automatique : plus grand rectangle couvert par au moins 90 % des images, suivi pendant l'empilement. Modifiable à tout moment, le stack lui-même n'est pas touché">Recadrer</label>
+          <select id="crop-mode">
+            <option value="auto">Bords mal couverts</option>
+            <option value="manual">Rectangle tracé</option>
+            <option value="off">Image entière</option>
+          </select>
+        </div>
+        <div class="button-pair">
+          <button type="button" id="btn-crop-draw" aria-pressed="false" title="Puis sur l'aperçu du stack : tracer le rectangle à garder (Échap pour annuler). Passe en « Rectangle tracé »">✛ Tracer</button>
+        </div>
+        <div id="crop-status" class="note">—</div>
+
         <div class="group-title">NPU de la carte</div>
         <div class="field check">
           <label for="npu-on" title="Débruite le stack affiché sur le NPU de la carte (réseau appris sur des séances au télescope, capteurs couleur en RAW) : bruit du fond divisé par 1,5 à 2,5, flux et couleur des étoiles gardés. Recalculé à chaque aperçu ; le FITS reste brut">Débruiter le stack affiché</label>
@@ -580,7 +594,9 @@ elQualityOn.addEventListener('change', () => {
     showQualityOn();
     view()?.setStarOptions(qualityOpts());
 });
-for (const [el, key] of [[elLineReject, 'lineReject'], [elRowBanding, 'rowBanding']]) {
+// 'lineRepair' : la case ne réparait pas les lignes autrefois (simple rejet,
+// clé 'lineReject') ; nouvelle clé pour repartir de la valeur par défaut
+for (const [el, key] of [[elLineReject, 'lineRepair'], [elRowBanding, 'rowBanding']]) {
     try { if (localStorage.getItem('live.' + key) === '0') el.checked = false; } catch {}
     el.addEventListener('change', () => {
         try { localStorage.setItem('live.' + key, el.checked ? '1' : '0'); } catch {}
@@ -728,6 +744,93 @@ elShapeOn.addEventListener('change', () => {
 new ResizeObserver(placeShape).observe(canvas);
 new ResizeObserver(placeShape).observe(document.getElementById('live-canvas'));
 document.getElementById('btn-zoom').addEventListener('click', () => requestAnimationFrame(placeShape));
+// Recadrage de l'aperçu (stack_crop.js, Stacker.setCrop) ; rectangle tracé
+// sur l'aperçu, en pixels de l'image entière
+const elCropMode = document.getElementById('crop-mode'), btnCropDraw = document.getElementById('btn-crop-draw');
+const elCropStatus = document.getElementById('crop-status');
+let cropRect = null;
+try { elCropMode.value = localStorage.getItem('live.cropMode') ?? 'auto'; } catch {}
+try { cropRect = JSON.parse(localStorage.getItem('live.cropRect') ?? 'null'); } catch {}
+if (!elCropMode.value) elCropMode.value = 'auto';
+const cropOpts = () => ({ mode: elCropMode.value === 'manual' && !cropRect ? 'off' : elCropMode.value, rect: cropRect });
+function showCropState() {
+    const c = view()?.cropInfo;
+    if (!c) { elCropStatus.textContent = elCropMode.value === 'manual' && !cropRect ? 'Tracer un rectangle sur l’aperçu.' : '—'; return; }
+    const r = c.rect;
+    elCropStatus.textContent = r
+        ? `${r.w}×${r.h} gardés sur ${c.fullWidth}×${c.fullHeight} (${Math.round(100 * r.w * r.h / (c.fullWidth * c.fullHeight))} %), à ${r.x}, ${r.y}`
+        : c.mode === 'auto' ? (c.reason === 'small'
+            ? `Image entière (${c.fullWidth}×${c.fullHeight}) : zone couverte par 90 % des images trop petite (moins du quart), tracer un rectangle si besoin.`
+            : `Image entière (${c.fullWidth}×${c.fullHeight}) : bords bien couverts.`)
+        : c.mode === 'manual' ? 'Tracer un rectangle sur l’aperçu.' : `Image entière (${c.fullWidth}×${c.fullHeight}).`;
+}
+elCropMode.addEventListener('change', () => {
+    try { localStorage.setItem('live.cropMode', elCropMode.value); } catch {}
+    view()?.setCrop(cropOpts());
+    showCropState();
+});
+{
+    const box = document.getElementById('preview-box');
+    const band = document.createElement('div');
+    band.style.cssText = 'position:fixed;display:none;border:2px solid #fc3;pointer-events:none;z-index:1000';
+    document.body.appendChild(band);
+    let drawing = false, start = null;
+    const setDrawing = (on) => {
+        drawing = on;
+        btnCropDraw.setAttribute('aria-pressed', on ? 'true' : 'false');
+        btnCropDraw.classList.toggle('btn-primary', on);
+        box.style.cursor = on ? 'crosshair' : '';
+        box.style.touchAction = on ? 'none' : '';
+        // pendant le tracé, l'image entière est affichée (on peut aussi agrandir le cadre)
+        if (on) {
+            const ok = !!view()?.cropInfo && !liveShown;
+            if (ok) view().setCrop({ mode: 'off' });
+            elCropStatus.textContent = ok ? 'Tracer le rectangle à garder sur l’image entière (Échap pour annuler).'
+                                          : 'Pas de stack affiché : lancer ou rejouer un empilement.';
+        } else {
+            band.style.display = 'none'; start = null;
+            view()?.setCrop(cropOpts());
+            showCropState();
+        }
+    };
+    btnCropDraw.addEventListener('click', () => setDrawing(!drawing));
+    addEventListener('keydown', (e) => { if (drawing && e.key === 'Escape') setDrawing(false); });
+    // écran → pixels de l'image entière (l'aperçu montre le cadre courant)
+    const toFull = (e, c, el) => {
+        const r = el.getBoundingClientRect(), cr = c.rect ?? { x: 0, y: 0, w: c.fullWidth, h: c.fullHeight };
+        return { x: cr.x + (e.clientX - r.left) / r.width * cr.w, y: cr.y + (e.clientY - r.top) / r.height * cr.h };
+    };
+    const grab = (e) => { e.stopPropagation(); e.preventDefault(); };
+    box.addEventListener('pointerdown', (e) => {
+        if (!drawing) return;
+        grab(e);
+        const c = view()?.cropInfo;
+        if (!c || liveShown) return;
+        box.setPointerCapture(e.pointerId);
+        start = { x: e.clientX, y: e.clientY, c };
+    }, true);
+    box.addEventListener('pointermove', (e) => {
+        if (!drawing || !start) return;
+        grab(e);
+        Object.assign(band.style, { display: 'block', left: Math.min(start.x, e.clientX) + 'px', top: Math.min(start.y, e.clientY) + 'px',
+            width: Math.abs(e.clientX - start.x) + 'px', height: Math.abs(e.clientY - start.y) + 'px' });
+    }, true);
+    box.addEventListener('pointerup', (e) => {
+        if (!drawing || !start) return;
+        grab(e);
+        const s0 = start;
+        start = null;
+        band.style.display = 'none';
+        if (Math.abs(e.clientX - s0.x) < 8 || Math.abs(e.clientY - s0.y) < 8) return;   // clic : on reste en tracé
+        const p = toFull({ clientX: s0.x, clientY: s0.y }, s0.c, canvas), q = toFull(e, s0.c, canvas);
+        cropRect = { x: Math.min(p.x, q.x), y: Math.min(p.y, q.y), w: Math.abs(q.x - p.x), h: Math.abs(q.y - p.y) };
+        try { localStorage.setItem('live.cropRect', JSON.stringify(cropRect)); localStorage.setItem('live.cropMode', 'manual'); } catch {}
+        elCropMode.value = 'manual';
+        setDrawing(false);
+    }, true);
+    for (const t of ['click', 'dblclick']) box.addEventListener(t, (e) => { if (drawing) grab(e); }, true);
+}
+
 elNpuGrad.addEventListener('change', () => {
     try { localStorage.setItem('live.npuGrad', elNpuGrad.checked ? '1' : '0'); } catch {}
     view()?.setNpuGradient(elNpuGrad.checked);
@@ -1218,11 +1321,14 @@ btnStart.addEventListener('click', async () => {
     stacker.setNpuGradient(elNpuGrad.checked && gradAvailable !== false);
     stacker.setNpuClean(elNpuClean.checked);
     stacker.setNpuComa(starComa());
+    stacker.setCrop(cropOpts());
     stacker.addEventListener('npu', showNpuState);
+    stacker.addEventListener('crop', showCropState);
     deconvInfo = null;
     showDeconvState();
     stacker.addEventListener('preview', () => {
         updateShape();
+        showCropState();
         showDeconvState();
         showTarget();
         showFxState();
