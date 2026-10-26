@@ -27,6 +27,12 @@ zone la plus nette ; la force mélange le résultat à la couche d'origine.
 gradient=1 : retrait du gradient (minicam/gradient.py, modèle gradnet.onnx,
 calculé sur le CPU), en premier, avant les étoiles et le débruitage.
 
+    GET  /npu/luckydn                      -> {"available": bool}
+    POST /npu/luckydn?w=&h=                corps : empilement RVB du Lucky Stack,
+                                           float32 little-endian, h×w×3
+         -> correction float32 h×w×3 à lui ajouter (minicam/luckydn.py) ;
+            en-tête X-Luckydn-Info (échelle, temps CPU/NPU en ms).
+
 sigma = bruit temporel de l'empilement pour les 4 cases de la cellule Bayer
 (y, x) = 00, 01, 10, 11 (σ d'une pose / √N, mesuré par l'empileur du
 navigateur, voir minicam/stackdn.py) ; absent, il est estimé sur l'image (un
@@ -50,7 +56,9 @@ router = APIRouter()
 STACKDN_MODEL = Path(__file__).resolve().parents[3] / "npu" / "stackdn.nb"
 STARNET_MODEL = Path(__file__).resolve().parents[3] / "npu" / "starnet.nb"
 GRADNET_MODEL = Path(__file__).resolve().parents[3] / "npu" / "gradnet.onnx"
+LUCKYDN_MODEL = Path(__file__).resolve().parents[3] / "npu" / "luckydn.nb"
 _dn = None
+_ld = None
 _sl = None
 _gr = None
 _dn_lock = threading.Lock()
@@ -84,6 +92,38 @@ def _gradient():
             _gr = GradientRemover(str(GRADNET_MODEL))
             log.info("retrait du gradient chargé (%s)", GRADNET_MODEL)
         return _gr
+
+
+def _lucky():
+    global _ld
+    with _dn_lock:
+        if _ld is None:
+            from minicam.luckydn import LuckyDenoiser
+            _ld = LuckyDenoiser(str(LUCKYDN_MODEL))
+            log.info("débruiteur Lucky chargé (%s)", LUCKYDN_MODEL)
+        return _ld
+
+
+@router.get("/npu/luckydn")
+async def luckydn_status() -> dict:
+    return {"available": LUCKYDN_MODEL.exists()}
+
+
+@router.post("/npu/luckydn")
+async def luckydn(request: Request, w: int, h: int) -> Response:
+    if not LUCKYDN_MODEL.exists():
+        raise HTTPException(503, "modèle luckydn.nb absent")
+    body = await request.body()
+    if len(body) != 12 * w * h:
+        raise HTTPException(400, f"corps de {len(body)} octets, {12 * w * h} attendus (h×w×3 float32)")
+    rgb = np.frombuffer(body, "<f4").reshape(h, w, 3)
+    try:
+        delta, info = await asyncio.to_thread(lambda: _lucky().rgb_correction(rgb))
+    except Exception as e:                       # noqa: BLE001
+        log.exception("débruitage Lucky")
+        raise HTTPException(500, str(e)) from e
+    return Response(content=delta.astype("<f4").tobytes(), media_type="application/octet-stream",
+                    headers={"X-Luckydn-Info": json.dumps(info)})
 
 
 @router.get("/npu/stackdn")

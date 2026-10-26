@@ -711,7 +711,7 @@ export class StreamingStacker extends EventTarget {
         // Débruitage NPU de l'empilement affiché (alignement étoiles, Bayer) :
         // correction RVB liée à un snapshot, ajoutée au rendu seulement
         this._npuOn            = false;   // au moins une opération NPU demandée
-        this._npuOps           = { denoise: false, starless: false, gradient: false, coma: 0, clean: true };
+        this._npuOps           = { denoise: false, starless: false, gradient: false, coma: 0, clean: true, lucky: false };
         // recadrage de l'aperçu avant toute la chaîne (stack_crop.js) : 'off' | 'auto' | 'manual'
         this._cropMode         = 'off';
         this._cropManual       = null;   // { x, y, w, h } en pixels de l'image entière
@@ -977,6 +977,14 @@ export class StreamingStacker extends EventTarget {
      */
     setNpuDenoise(on) { this._setNpu({ denoise: !!on }); }
 
+    /** Débruitage de l'empilement RVB du Lucky Stack (NPU, minicam/luckydn.py), avant l'accentuation. */
+    setNpuLucky(on) { this._setNpu({ lucky: !!on }); }
+
+    /** Aperçu que la carte peut traiter : mosaïque (Live Stack) ou RVB (Lucky Stack). */
+    _npuCan(snap) {
+        return !!(snap?.mosaic || (this._npuOps.lucky && snap?.data?.length === 4 * snap.width * snap.height));
+    }
+
     /** Retrait des étoiles de l'empilement affiché (NPU, minicam/starless.py), même mécanisme. */
     setNpuStarless(on) { this._setNpu({ starless: !!on }); }
 
@@ -1073,13 +1081,13 @@ export class StreamingStacker extends EventTarget {
         return d.T;
     }
 
-    get _npuKey() { const o = this._npuOps; return `${+o.denoise}${+o.starless}${+o.gradient}|${o.starless ? `${o.coma ?? 0}${+o.clean}` : 0}`; }
+    get _npuKey() { const o = this._npuOps; return `${+o.denoise}${+o.starless}${+o.gradient}${+o.lucky}|${o.starless ? `${o.coma ?? 0}${+o.clean}` : 0}`; }
 
     _setNpu(ops) {
         Object.assign(this._npuOps, ops);
-        this._npuOn = this._npuOps.denoise || this._npuOps.starless || this._npuOps.gradient;
+        this._npuOn = this._npuOps.denoise || this._npuOps.starless || this._npuOps.gradient || this._npuOps.lucky;
         if (this._npuDn && this._npuDn.key !== this._npuKey) this._npuDn = null;   // autres opérations : à refaire
-        if (this._npuOn && this._lastSnap?.mosaic) this._runNpu(this._lastSnap);
+        if (this._npuOn && this._npuCan(this._lastSnap)) this._runNpu(this._lastSnap);
         else if (this._npuOn && this._stackWorker && this._initialized) this._updatePreview();   // snapshot avec mosaïque
         this._scheduleRender();
         this.dispatchEvent(new CustomEvent('npu'));
@@ -1089,7 +1097,7 @@ export class StreamingStacker extends EventTarget {
     get npuState() {
         if (!this._npuOn) return 'off';
         if (this.npuInfo?.error) return 'error';
-        if (this._lastSnap?.npuAsked && !this._lastSnap.mosaic) return 'unavailable';
+        if (this._lastSnap?.npuAsked && !this._npuCan(this._lastSnap)) return 'unavailable';
         if (this._npuBusy) return 'busy';
         return this._npuDn && this._npuDn.src === this._lastSnap && this._npuDn.key === this._npuKey ? 'ready' : 'stale';
     }
@@ -1099,27 +1107,30 @@ export class StreamingStacker extends EventTarget {
         this._npuBusy = true;
         this.dispatchEvent(new CustomEvent('npu'));
         try {
-            const { width: w, height: h, mosaic, noise, bayer } = snap;
-            const sigma = noise?.length === 4 && noise.every((v) => v > 0)
-                ? `&sigma=${noise.map((v) => v.toPrecision(6)).join(',')}` : '';
-            const t0 = performance.now();
-            const key = this._npuKey;
-            const ops = `&denoise=${+this._npuOps.denoise}&starless=${+this._npuOps.starless}`
-                + `&gradient=${+this._npuOps.gradient}`
-                + (this._npuOps.starless && this._npuOps.coma > 0 ? `&coma=${this._npuOps.coma.toFixed(2)}` : '')
-                + (this._npuOps.starless && this._npuOps.clean ? '&clean=1' : '');
-            const r = await fetch(`/npu/stackdn?w=${w}&h=${h}&bayer=${bayer}${sigma}${ops}`, {
-                method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: mosaic });
-            if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
-            const buf = await r.arrayBuffer();
-            const delta = new Float32Array(buf, 0, w * h);
-            const info = JSON.parse(r.headers.get('X-Stackdn-Info') ?? '{}');
-            // couche d'étoiles (retrait des étoiles) : recomposition au rendu
-            const stars = r.headers.get('X-Stackdn-Layers') === 'stars' && buf.byteLength >= 8 * w * h
-                ? mosaicCorrection(new Float32Array(buf, 4 * w * h, w * h), w, h, bayer) : null;
-            this._npuDn = { src: snap, key, corr: mosaicCorrection(delta, w, h, bayer), stars };
-            this.npuInfo = { ...info, totalMs: Math.round(performance.now() - t0) };
-            if (this._lastSnap === snap) this._scheduleRender();
+            if (!snap.mosaic) await this._runNpuLucky(snap);
+            else {
+                const { width: w, height: h, mosaic, noise, bayer } = snap;
+                const sigma = noise?.length === 4 && noise.every((v) => v > 0)
+                    ? `&sigma=${noise.map((v) => v.toPrecision(6)).join(',')}` : '';
+                const t0 = performance.now();
+                const key = this._npuKey;
+                const ops = `&denoise=${+this._npuOps.denoise}&starless=${+this._npuOps.starless}`
+                    + `&gradient=${+this._npuOps.gradient}`
+                    + (this._npuOps.starless && this._npuOps.coma > 0 ? `&coma=${this._npuOps.coma.toFixed(2)}` : '')
+                    + (this._npuOps.starless && this._npuOps.clean ? '&clean=1' : '');
+                const r = await fetch(`/npu/stackdn?w=${w}&h=${h}&bayer=${bayer}${sigma}${ops}`, {
+                    method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: mosaic });
+                if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
+                const buf = await r.arrayBuffer();
+                const delta = new Float32Array(buf, 0, w * h);
+                const info = JSON.parse(r.headers.get('X-Stackdn-Info') ?? '{}');
+                // couche d'étoiles (retrait des étoiles) : recomposition au rendu
+                const stars = r.headers.get('X-Stackdn-Layers') === 'stars' && buf.byteLength >= 8 * w * h
+                    ? mosaicCorrection(new Float32Array(buf, 4 * w * h, w * h), w, h, bayer) : null;
+                this._npuDn = { src: snap, key, corr: mosaicCorrection(delta, w, h, bayer), stars };
+                this.npuInfo = { ...info, totalMs: Math.round(performance.now() - t0) };
+                if (this._lastSnap === snap) this._scheduleRender();
+            }
         } catch (e) {
             this.npuInfo = { error: e.message };
             console.warn('[Stacker] débruitage NPU :', e.message);
@@ -1129,7 +1140,7 @@ export class StreamingStacker extends EventTarget {
         }
         // un aperçu plus récent est arrivé pendant l'envoi
         const last = this._lastSnap;
-        if (this._npuOn && !this.npuInfo?.error && last?.mosaic
+        if (this._npuOn && !this.npuInfo?.error && this._npuCan(last)
             && (last !== snap || this._npuDn?.key !== this._npuKey)) this._runNpu(last);
     }
 
@@ -1145,7 +1156,7 @@ export class StreamingStacker extends EventTarget {
         if (this._fullSnap) {
             this._setSnapFromFull(this._fullSnap);
             this._scheduleRender();
-            if (this._npuOn && this._lastSnap.mosaic) this._runNpu(this._lastSnap);
+            if (this._npuOn && this._npuCan(this._lastSnap)) this._runNpu(this._lastSnap);
         }
         this.dispatchEvent(new CustomEvent('crop'));
     }
@@ -1180,6 +1191,24 @@ export class StreamingStacker extends EventTarget {
         const same = prev === r || (prev && r && prev.x === r.x && prev.y === r.y && prev.w === r.w && prev.h === r.h);
         if (!same) this._npuDn = null;          // autre cadre : correction de la carte à refaire
         this._lastSnap = r ? cropSnap(full, r) : full;
+    }
+
+    // Lucky Stack : l'empilement RVB part en float32 h×w×3, la correction
+    // revient au même format (alpha 0 : rien à corriger)
+    async _runNpuLucky(snap) {
+        const { width: w, height: h, data } = snap, n = w * h;
+        const rgb = new Float32Array(3 * n);
+        for (let i = 0; i < n; i++) { rgb[3 * i] = data[4 * i]; rgb[3 * i + 1] = data[4 * i + 1]; rgb[3 * i + 2] = data[4 * i + 2]; }
+        const t0 = performance.now(), key = this._npuKey;
+        const r = await fetch(`/npu/luckydn?w=${w}&h=${h}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: rgb });
+        if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
+        const d = new Float32Array(await r.arrayBuffer());
+        const corr = new Float32Array(4 * n);
+        for (let i = 0; i < n; i++) { corr[4 * i] = d[3 * i]; corr[4 * i + 1] = d[3 * i + 1]; corr[4 * i + 2] = d[3 * i + 2]; }
+        this._npuDn = { src: snap, key, corr, stars: null };
+        this.npuInfo = { lucky: JSON.parse(r.headers.get('X-Luckydn-Info') ?? '{}'), totalMs: Math.round(performance.now() - t0) };
+        if (this._lastSnap === snap) this._scheduleRender();
     }
 
     /** Affichage de la déconvolution : { enabled, antiRing, noiseK, starFrac } (sans recalcul). */
@@ -1914,7 +1943,7 @@ export class StreamingStacker extends EventTarget {
                                 ...(snap.mosaicBuffer ? { mosaic: new Float32Array(snap.mosaicBuffer), noise: snap.noise,
                                                           bayer: snap.bayer } : {}) });
         this._render();
-        if (this._npuOn && this._lastSnap.mosaic) this._runNpu(this._lastSnap);
+        if (this._npuOn && this._npuCan(this._lastSnap)) this._runNpu(this._lastSnap);
     }
 
     /**

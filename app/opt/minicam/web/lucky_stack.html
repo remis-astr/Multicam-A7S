@@ -277,6 +277,11 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 
         <div class="group-title">Accentuation</div>
         <div class="field check">
+          <label for="lucky-npu" title="Débruite l'empilement sur le NPU de la carte avant l'accentuation (réseau appris sur des vidéos de planètes et de la Lune : deux moitiés des mêmes images gardées, sans image « propre »). Moins de grain : les ondelettes peuvent pousser plus fort. Recalculé à chaque aperçu ; le FITS reste brut">Débruiter (NPU de la carte)</label>
+          <input type="checkbox" id="lucky-npu">
+        </div>
+        <div id="lucky-npu-status" class="note">Désactivé.</div>
+        <div class="field check">
           <label for="post-live" title="Applique ondelettes, débruitage et CLAHE à chaque aperçu pendant l'empilement (calcul sur le processeur, ~0,1–0,3 s par aperçu : aperçu un peu moins fluide)">En direct <span class="hint">sinon à la fin du stack</span></label>
           <input type="checkbox" id="post-live">
         </div>
@@ -394,6 +399,36 @@ try { elPostLive.checked = localStorage.getItem('lucky.postLive') === '1'; } cat
 elPostLive.addEventListener('change', () => {
     try { localStorage.setItem('lucky.postLive', elPostLive.checked ? '1' : '0'); } catch {}
     view()?.setPostLive(elPostLive.checked);
+});
+// Débruitage NPU de l'empilement (route /npu/luckydn de la carte), avant les ondelettes
+const elLuckyNpu = document.getElementById('lucky-npu'), elLuckyNpuStatus = document.getElementById('lucky-npu-status');
+try { elLuckyNpu.checked = localStorage.getItem('lucky.npu') === '1'; } catch {}
+let luckyNpuAvailable = null;
+fetch('/npu/luckydn').then((r) => r.json()).then((j) => { luckyNpuAvailable = !!j.available; showLuckyNpu(); })
+    .catch(() => { luckyNpuAvailable = false; showLuckyNpu(); });
+// le direct (avant lancement) n'est pas débruité : seulement un empilement
+const npuView = () => { const v = view(); return v && v !== liveView ? v : null; };
+function showLuckyNpu() {
+    elLuckyNpu.disabled = luckyNpuAvailable === false;
+    if (luckyNpuAvailable === false) { elLuckyNpuStatus.textContent = 'Modèle absent de la carte (opt/minicam/npu/luckydn.nb).'; return; }
+    const v = npuView(), st = v?.npuState ?? (elLuckyNpu.checked ? 'stale' : 'off'), i = v?.npuInfo;
+    elLuckyNpuStatus.textContent = {
+        off: 'Désactivé.',
+        unavailable: 'Image non traitable.',
+        busy: 'Calcul en cours sur la carte…',
+        stale: 'En attente du prochain aperçu.',
+        error: `Erreur : ${i?.error ?? '?'}`,
+        ready: i?.lucky?.ms ? `Fait : NPU ${i.lucky.ms.npu} ms, total ${(i.totalMs / 1000).toFixed(1)} s (transfert compris).` : 'Fait.',
+    }[st] ?? st;
+}
+function applyLuckyNpu(s) {
+    s.setNpuLucky(elLuckyNpu.checked && luckyNpuAvailable !== false);
+    s.addEventListener('npu', showLuckyNpu);
+}
+elLuckyNpu.addEventListener('change', () => {
+    try { localStorage.setItem('lucky.npu', elLuckyNpu.checked ? '1' : '0'); } catch {}
+    npuView()?.setNpuLucky(elLuckyNpu.checked);
+    showLuckyNpu();
 });
 const postValues = () => ({
     wavelets:       elWav.map((e) => parseFloat(e.value)),
@@ -1010,6 +1045,7 @@ btnStart.addEventListener('click', async () => {
         updateStatusBar();
     });
 
+    applyLuckyNpu(stacker);
     stacker.addEventListener('preview', () => {
         updateStats();   // compteurs après empilement (l'événement 'frame' les précède)
         placeholder.style.display = 'none';

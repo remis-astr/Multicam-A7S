@@ -17,3 +17,7 @@ StreakNet et le débruiteur temporel ont été appris le 21/10/2026 sur des nuit
 - gradnet.onnx : retrait du gradient v1 (U-Net sur l'image réduite 4×144×256, unités du ciel compressées),
   appris le 24/10/2026 (fond sans objets étendus faibles, puis polynôme de degré 3) ; calculé sur le CPU par
   cv2.dnn (≈ 70 ms, chaîne 0,25 s en 1080p, ≈ 1 s en 12 Mpx), pas de NBG. Page Live Stack : « Retirer le gradient ».
+- luckydn.nb : débruitage de l'empilement du Lucky Stack v1 (U-Net aveugle RVB -> correction RVB, entrée 3×512×512
+  int16 virgule fixe, empilement fond retiré ramené à 0–16), appris le 26/10/2026 en Noise2Noise sur des
+  demi-empilements de vidéos de planètes et de la Lune (Pi, SharpCap, ser-player, BiggSky Quick Start Data de
+  David Richards) ; exact sur le NPU (58 ms par tuile). Page Lucky Stack : « Débruiter (NPU de la carte) ».
