@@ -22,6 +22,8 @@ Mise à jour du 25 octobre : traitements du **Live Stack** sur la carte (débrui
 étoiles, nettoyage des résidus, retrait du gradient, correction de la coma et des couleurs des
 étoiles), recomposition des étoiles réglable, carte de forme des étoiles, bouton Pause, tramage de
 l'affichage, compression HDR en étirement manuel.
+Mise à jour du 26 octobre : **Lucky Stack** débruité et accentué par réseaux appris sur le NPU de la
+carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique de l'IMX327**.
 
 ---
 
@@ -84,6 +86,7 @@ l'affichage, compression HDR en étirement manuel.
 | IMX477 (caméra HQ) | Oui : 13 modes aux cadences calculées, 12 Mpx en RAW ; **zone capteur** : fenêtre déplacée sur le capteur pendant le flux (clic sur l'aperçu), zone libre 256×128…4048×3040 (804 i/s en 256×128, 227 i/s en 832×576) |
 | Zone capteur IMX327/IMX462 | Oui : bandes 540/480 centrées et déplaçables pendant le flux (lignes sur le capteur, largeur en logiciel), hauteur libre 64…1080 (544 i/s en 1920×64) |
 | IMX585 (module Soho Enterprise) | Oui, **en 4 voies MIPI** (nappe Radxa 31→22, `/etc/modprobe.d/imx585-mipi.conf`) : 3840×2160 30 i/s, 1916×1080 115 i/s, 1280×720 191 i/s, 640×480 271 i/s, 1920×1080 binné 69 i/s (moyenne 2×2 numérique sur la puce, même S/B qu'un binning logiciel) ; en 2 voies : 15 / 58 / 125 / 237 / 60 ; **zone capteur** (fenêtre déplacée pendant le flux, zone libre 256×128…3840×2160, 710 i/s en 256×128 ; lien limité à 891 Mb/s par voie : 1188/1440 inutilisables sur l'A733) |
+| IMX327 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×3 (HCG ×2,535 mesuré sur le module Innomaker, sans saut de luminosité), environ 26 % de bruit de lecture en moins à gain égal, gain jusqu'à ×162, pastille LCG/HCG à côté du gain |
 | IMX585 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×19 (HCG ×5,85, sans saut de luminosité mesuré), gain jusqu'à ×374, pastille LCG/HCG à côté du gain |
 | IMX585 : ClearHDR | Case à côté du gain : fusion HG/LG sur le capteur, RAW12 compressé puis linéarisé en 16 bits par Multicam (FITS, SER), cadence moitié (binné 30 i/s), gain ≤ ×15,85. Le RAW16 linéaire du Pi est impossible : le TDM de l'A733 n'accepte que 8/10/12 bits |
 | IMX462, IMX678, IMX662 | Drivers et overlays prêts (mêmes contrôles de zone que l'IMX585 pour l'IMX678/662), non essayés |
@@ -215,6 +218,21 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
   moyenne des étoiles par zone (allongement, queue de coma, taille, centre
   optique). Environ 1 à 5 s par aperçu selon les options, sur le CPU et le NPU
   de la carte.
+- **Lucky Stack sur le NPU** : la page envoie l'empilement RVB à
+  `/npu/luckydn` ; la carte renvoie des corrections dosées dans la page sans
+  recalcul. **Débruitage** (`luckydn.py`, `npu/luckydn.nb`, Noise2Noise appris
+  sur des demi-empilements de vidéos de planètes et de la Lune, 58 ms par
+  tuile 512²), case « Débruiter (NPU de la carte) ». **Netteté apprise**
+  (`npu/luckysharp.nb`, 96 ms par tuile), curseur du même nom : U-Net appris à
+  défaire le flou d'un empilement Lucky (diffraction, turbulence résiduelle
+  jusqu'à σ 5 px, vidéos linéaires ou encodées en gamma) sur des images de
+  sondes et de Hubble ramenées à l'échantillonnage de l'A7S. Un second curseur,
+  « Détails inventés » (modèle génératif `npu/luckysharp_gen.nb`), s'activera
+  quand ce modèle sera installé.
+  Données d'apprentissage : vidéos personnelles, ser-player (Jupiter, Mars),
+  **BiggSky Quick Start Data (David Richards)** ; références : Wikimedia
+  Commons, domaine public (NASA, JPL, SSI, LROC, MSSS, ESA/Hubble) ou CC BY
+  (Kevin M. Gill, CC BY 2.0).
 - **Allsky** (`minicam/allsky/`) : modèles appris dans `npu/allsky` du dépôt
   de travail A7S, sur de vraies nuits IMX327, exécutés sur le NPU par ctypes
   sur `libNBGlinker.so` du système (`npu.py`, tuiles au-delà de 1080p) :

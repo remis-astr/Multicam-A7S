@@ -211,7 +211,10 @@ IMX327 = SensorProfile(
     ],
     raw_size=(1920, 1080),
     raw_format="SRGGB12_CSI2P",
-    gain_max=64.0,
+    # effective gain: x64 x HCG factor 2.53 (measured 2026-10-26 on the
+    # Innomaker module), HCG from x3 (HCG register 0 = x2.53: no jump);
+    # HCG = about 26 % less read noise at the same effective gain
+    gain_max=162.0,
     dtoverlay="imx290,clock-frequency=74250000",
     black_level=3840,
     zone=SensorZone(
@@ -220,6 +223,7 @@ IMX327 = SensorProfile(
         clock_hz=148.5e6, line_clk_per_bit=0.0, line_extra=0, line_min=2200, vblank=60,
         hw_x=False, crop_step=2, line_min_slow=4400,
     ),
+    hcg_threshold=3.0,
 )
 
 # Same 1920x1080 2.9µm-pixel family as the IMX327, driven by the very same

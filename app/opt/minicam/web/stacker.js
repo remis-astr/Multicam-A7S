@@ -711,7 +711,7 @@ export class StreamingStacker extends EventTarget {
         // Débruitage NPU de l'empilement affiché (alignement étoiles, Bayer) :
         // correction RVB liée à un snapshot, ajoutée au rendu seulement
         this._npuOn            = false;   // au moins une opération NPU demandée
-        this._npuOps           = { denoise: false, starless: false, gradient: false, coma: 0, clean: true, lucky: false, luckySharp: 0 };
+        this._npuOps           = { denoise: false, starless: false, gradient: false, coma: 0, clean: true, lucky: false, luckySharp: 0, luckyGen: 0 };
         // recadrage de l'aperçu avant toute la chaîne (stack_crop.js) : 'off' | 'auto' | 'manual'
         this._cropMode         = 'off';
         this._cropManual       = null;   // { x, y, w, h } en pixels de l'image entière
@@ -993,16 +993,29 @@ export class StreamingStacker extends EventTarget {
         this._setNpu({ luckySharp: a });
     }
 
-    // correction affichée du Lucky Stack = débruitage (si demandé) + dose × netteté
+    /** Détails inventés du Lucky Stack (luckysharp_gen.nb, génératif), dose 0–1,5 ; comme la netteté. */
+    setNpuLuckyGen(v) {
+        const a = Math.max(0, Math.min(1.5, +v || 0));
+        if ((a > 0) === (this._npuOps.luckyGen > 0)) {
+            this._npuOps.luckyGen = a;
+            this._luckyCompose(this._npuDn);
+            this._scheduleRender();
+            return;
+        }
+        this._setNpu({ luckyGen: a });
+    }
+
+    // correction affichée du Lucky Stack = débruitage (si demandé) + doses × couches de netteté
     _luckyCompose(d) {
         if (!d?.luckyDn) return;
-        const o = this._npuOps, a = o.luckySharp, c = d.corr, dn = d.luckyDn, sh = d.luckySharp;
-        for (let i = 0; i < c.length; i++) c[i] = (o.lucky ? dn[i] : 0) + (sh ? a * sh[i] : 0);
+        const o = this._npuOps, a = o.luckySharp, g = o.luckyGen ?? 0, c = d.corr, dn = d.luckyDn;
+        const sh = d.luckyLayers?.sharp, gn = d.luckyLayers?.gen;
+        for (let i = 0; i < c.length; i++) c[i] = (o.lucky ? dn[i] : 0) + (sh ? a * sh[i] : 0) + (gn ? g * gn[i] : 0);
     }
 
     /** Aperçu que la carte peut traiter : mosaïque (Live Stack) ou RVB (Lucky Stack). */
     _npuCan(snap) {
-        return !!(snap?.mosaic || ((this._npuOps.lucky || this._npuOps.luckySharp > 0) && snap?.data?.length === 4 * snap.width * snap.height));
+        return !!(snap?.mosaic || ((this._npuOps.lucky || this._npuOps.luckySharp > 0 || this._npuOps.luckyGen > 0) && snap?.data && snap.data.length === 4 * snap.width * snap.height));
     }
 
     /** Retrait des étoiles de l'empilement affiché (NPU, minicam/starless.py), même mécanisme. */
@@ -1101,12 +1114,12 @@ export class StreamingStacker extends EventTarget {
         return d.T;
     }
 
-    get _npuKey() { const o = this._npuOps; return `${+o.denoise}${+o.starless}${+o.gradient}${+o.lucky}${+(o.luckySharp > 0)}|${o.starless ? `${o.coma ?? 0}${+o.clean}` : 0}`; }
+    get _npuKey() { const o = this._npuOps; return `${+o.denoise}${+o.starless}${+o.gradient}${+o.lucky}${+(o.luckySharp > 0)}${+(o.luckyGen > 0)}|${o.starless ? `${o.coma ?? 0}${+o.clean}` : 0}`; }
 
     _setNpu(ops) {
         Object.assign(this._npuOps, ops);
         this._npuOn = this._npuOps.denoise || this._npuOps.starless || this._npuOps.gradient || this._npuOps.lucky
-            || this._npuOps.luckySharp > 0;
+            || this._npuOps.luckySharp > 0 || this._npuOps.luckyGen > 0;
         if (this._npuDn && this._npuDn.key !== this._npuKey) this._npuDn = null;   // autres opérations : à refaire
         if (this._npuOn && this._npuCan(this._lastSnap)) this._runNpu(this._lastSnap);
         else if (this._npuOn && this._stackWorker && this._initialized) this._updatePreview();   // snapshot avec mosaïque
@@ -1221,7 +1234,8 @@ export class StreamingStacker extends EventTarget {
         const rgb = new Float32Array(3 * n);
         for (let i = 0; i < n; i++) { rgb[3 * i] = data[4 * i]; rgb[3 * i + 1] = data[4 * i + 1]; rgb[3 * i + 2] = data[4 * i + 2]; }
         const t0 = performance.now(), key = this._npuKey;
-        const r = await fetch(`/npu/luckydn?w=${w}&h=${h}&sharp=${+(this._npuOps.luckySharp > 0)}`, {
+        const r = await fetch(`/npu/luckydn?w=${w}&h=${h}&sharp=${+(this._npuOps.luckySharp > 0)}`
+            + `&gen=${+(this._npuOps.luckyGen > 0)}`, {
             method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: rgb });
         if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
         const buf = await r.arrayBuffer();
@@ -1230,8 +1244,10 @@ export class StreamingStacker extends EventTarget {
             for (let i = 0; i < n; i++) { o[4 * i] = d[3 * i]; o[4 * i + 1] = d[3 * i + 1]; o[4 * i + 2] = d[3 * i + 2]; }
             return o;
         };
-        const luckySharp = r.headers.get('X-Luckydn-Layers') === 'sharp' && buf.byteLength >= 24 * n ? rgba(12 * n) : null;
-        this._npuDn = { src: snap, key, corr: new Float32Array(4 * n), stars: null, luckyDn: rgba(0), luckySharp };
+        // couches de netteté à la suite du débruitage, dans l'ordre de l'en-tête
+        const names = (r.headers.get('X-Luckydn-Layers') ?? '').split(',').filter(Boolean), luckyLayers = {};
+        names.forEach((k, j) => { if (buf.byteLength >= 12 * n * (j + 2)) luckyLayers[k] = rgba(12 * n * (j + 1)); });
+        this._npuDn = { src: snap, key, corr: new Float32Array(4 * n), stars: null, luckyDn: rgba(0), luckyLayers };
         this._luckyCompose(this._npuDn);
         this.npuInfo = { lucky: JSON.parse(r.headers.get('X-Luckydn-Info') ?? '{}'), totalMs: Math.round(performance.now() - t0) };
         if (this._lastSnap === snap) this._scheduleRender();

@@ -285,6 +285,11 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <input type="range" id="lucky-sharp" min="0" max="150" step="5" value="0">
           <span class="range-val" id="lucky-sharp-val">non</span>
         </div>
+        <div class="slider">
+          <label for="lucky-gen" title="Détails inventés sur le NPU de la carte, appliqués à l'image débruitée : réseau génératif entraîné à rendre des détails nets dans le style des images de sondes et de Hubble (festons, bords de bandes, cratères, rayons lunaires). Les détails sont plausibles, pas forcément réels. 100 % = correction apprise, moins = plus doux ; se cumule avec la netteté apprise. Dosage sans recalcul">Détails inventés <span class="hint">NPU</span></label>
+          <input type="range" id="lucky-gen" min="0" max="150" step="5" value="0">
+          <span class="range-val" id="lucky-gen-val">non</span>
+        </div>
         <div id="lucky-npu-status" class="note">Désactivé.</div>
         <div class="field check">
           <label for="post-live" title="Applique ondelettes, débruitage et CLAHE à chaque aperçu pendant l'empilement (calcul sur le processeur, ~0,1–0,3 s par aperçu : aperçu un peu moins fluide)">En direct <span class="hint">sinon à la fin du stack</span></label>
@@ -408,22 +413,27 @@ elPostLive.addEventListener('change', () => {
 // Débruitage NPU de l'empilement (route /npu/luckydn de la carte), avant les ondelettes
 const elLuckyNpu = document.getElementById('lucky-npu'), elLuckyNpuStatus = document.getElementById('lucky-npu-status');
 try { elLuckyNpu.checked = localStorage.getItem('lucky.npu') === '1'; } catch {}
-const elLuckySharp = document.getElementById('lucky-sharp');
+const elLuckySharp = document.getElementById('lucky-sharp'), elLuckyGen = document.getElementById('lucky-gen');
 try { const v = localStorage.getItem('lucky.sharp'); if (v != null) elLuckySharp.value = v; } catch {}
+try { const v = localStorage.getItem('lucky.gen'); if (v != null) elLuckyGen.value = v; } catch {}
 const luckySharp = () => parseInt(elLuckySharp.value) / 100;
+const luckyGen = () => parseInt(elLuckyGen.value) / 100;
 const showLuckySharp = () => {
-    document.getElementById('lucky-sharp-val').textContent = elLuckySharp.value === '0' ? 'non' : `${elLuckySharp.value} %`;
+    for (const el of [elLuckySharp, elLuckyGen]) {
+        document.getElementById(`${el.id}-val`).textContent = el.value === '0' ? 'non' : `${el.value} %`;
+    }
 };
 showLuckySharp();
-let luckyNpuAvailable = null, luckySharpAvailable = null;
+let luckyNpuAvailable = null, luckySharpAvailable = null, luckyGenAvailable = null;
 fetch('/npu/luckydn').then((r) => r.json()).then((j) => {
-    luckyNpuAvailable = !!j.available; luckySharpAvailable = !!j.sharp; showLuckyNpu();
-}).catch(() => { luckyNpuAvailable = luckySharpAvailable = false; showLuckyNpu(); });
+    luckyNpuAvailable = !!j.available; luckySharpAvailable = !!j.sharp; luckyGenAvailable = !!j.gen; showLuckyNpu();
+}).catch(() => { luckyNpuAvailable = luckySharpAvailable = luckyGenAvailable = false; showLuckyNpu(); });
 // le direct (avant lancement) n'est pas débruité : seulement un empilement
 const npuView = () => { const v = view(); return v && v !== liveView ? v : null; };
 function showLuckyNpu() {
     elLuckyNpu.disabled = luckyNpuAvailable === false;
     elLuckySharp.disabled = luckySharpAvailable === false;
+    elLuckyGen.disabled = luckyGenAvailable === false;
     if (luckyNpuAvailable === false) { elLuckyNpuStatus.textContent = 'Modèle absent de la carte (opt/minicam/npu/luckydn.nb).'; return; }
     const v = npuView(), st = v?.npuState ?? (elLuckyNpu.checked ? 'stale' : 'off'), i = v?.npuInfo;
     elLuckyNpuStatus.textContent = {
@@ -433,19 +443,27 @@ function showLuckyNpu() {
         stale: 'En attente du prochain aperçu.',
         error: `Erreur : ${i?.error ?? '?'}`,
         ready: i?.lucky?.ms ? `Fait : débruitage NPU ${i.lucky.ms.npu} ms`
-            + (i.lucky.ms.npu_nettete != null ? `, netteté NPU ${i.lucky.ms.npu_nettete} ms` : '')
+            + (i.lucky.ms.npu_sharp != null ? `, netteté NPU ${i.lucky.ms.npu_sharp} ms` : '')
+            + (i.lucky.ms.npu_gen != null ? `, détails inventés NPU ${i.lucky.ms.npu_gen} ms` : '')
             + `, total ${(i.totalMs / 1000).toFixed(1)} s (transfert compris).` : 'Fait.',
     }[st] ?? st;
 }
 function applyLuckyNpu(s) {
     s.setNpuLucky(elLuckyNpu.checked && luckyNpuAvailable !== false);
     s.setNpuLuckySharp(luckySharpAvailable !== false ? luckySharp() : 0);
+    s.setNpuLuckyGen(luckyGenAvailable !== false ? luckyGen() : 0);
     s.addEventListener('npu', showLuckyNpu);
 }
 elLuckySharp.addEventListener('input', () => {
     try { localStorage.setItem('lucky.sharp', elLuckySharp.value); } catch {}
     showLuckySharp();
     npuView()?.setNpuLuckySharp(luckySharp());
+    showLuckyNpu();
+});
+elLuckyGen.addEventListener('input', () => {
+    try { localStorage.setItem('lucky.gen', elLuckyGen.value); } catch {}
+    showLuckySharp();
+    npuView()?.setNpuLuckyGen(luckyGen());
     showLuckyNpu();
 });
 elLuckyNpu.addEventListener('change', () => {

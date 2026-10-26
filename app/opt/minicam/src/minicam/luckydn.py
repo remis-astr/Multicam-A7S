@@ -19,7 +19,11 @@ d'entrée et de sortie) : appliquée à l'image débruitée, comme à
 l'apprentissage ; correction séparée, dosée dans la page.
 
     dn = LuckyDenoiser("/opt/minicam/npu/luckydn.nb", "/opt/minicam/npu/luckysharp.nb")
-    delta, sharp, info = dn.process(rgb_float32, sharp=True)
+    delta, layers, info = dn.process(rgb_float32, ("sharp",))   # layers["sharp"]
+
+Deux modèles de netteté peuvent coexister, chacun dosé dans la page :
+"sharp" (luckysharp.nb, fidèle : perte L1) et "gen" (luckysharp_gen.nb,
+génératif : détails inventés dans le style des références).
 """
 from __future__ import annotations
 
@@ -48,10 +52,11 @@ class LuckyDenoiser:
     """model : chemin d'un NBG (NPU) ou objet ayant in_shape, in_dtype,
     in_params et run() comme minicam.allsky.npu.NbgModel."""
 
-    def __init__(self, model, sharp_model=None) -> None:
+    def __init__(self, model, sharp_model=None, gen_model=None) -> None:
         from minicam.allsky.npu import NbgModel
-        self.model = NbgModel(model) if isinstance(model, str) else model
-        self.sharp = NbgModel(sharp_model) if isinstance(sharp_model, str) else sharp_model
+        load = lambda m: NbgModel(m) if isinstance(m, str) else m   # noqa: E731
+        self.model = load(model)
+        self.layers = {k: load(m) for k, m in (("sharp", sharp_model), ("gen", gen_model)) if m is not None}
         self.lock = threading.Lock()
 
     @staticmethod
@@ -67,19 +72,20 @@ class LuckyDenoiser:
         # y : correction en unités normalisées (sortie déquantifiée par le runtime)
         return (y.transpose(1, 2, 0) * (s / SCALE)).astype(np.float32), ms
 
-    def process(self, rgb: np.ndarray, sharp: bool = False) -> tuple[np.ndarray, np.ndarray | None, dict]:
+    def process(self, rgb: np.ndarray, layers=()) -> tuple[np.ndarray, dict, dict]:
         """Empilement (H, W, 3) float32, toute échelle -> correction du débruitage,
-        correction de netteté (de l'image débruitée, ou None), informations."""
+        corrections des couches de netteté demandées et disponibles (de l'image
+        débruitée), informations."""
         t0 = time.perf_counter()
+        out = {}
         with self.lock:
             delta, ms = self._run(self.model, rgb)
             info = {"ms": {"npu": ms}}
-            sd = None
-            if sharp and self.sharp is not None:
-                sd, ms2 = self._run(self.sharp, rgb + delta)
-                info["ms"]["npu_nettete"] = ms2
+            for k in layers:
+                if k in self.layers:
+                    out[k], info["ms"][f"npu_{k}"] = self._run(self.layers[k], rgb + delta)
         info["ms"]["total"] = round(1000 * (time.perf_counter() - t0))
-        return delta, sd, info
+        return delta, out, info
 
     def rgb_correction(self, rgb: np.ndarray) -> tuple[np.ndarray, dict]:
         delta, _, info = self.process(rgb)
