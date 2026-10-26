@@ -60,6 +60,8 @@ export const DSO_DEFAULTS = {
     align:         true,          // false : pas de recalage (monture guidée), le reste inchangé
     minStars:      8,             // étoiles appariées minimum
     minInlierFrac: 0.15,          // et au moins cette part des étoiles détectées (faux appariements)
+    scaleTol:      0.3,           // écart d'échelle toléré à la référence : séances d'autres nuits avec
+                                  // une autre optique (M51 IMX290 : 06/09 à ×0,854 du 01/09)
     rowBanding:    true,          // retire le décalage propre à chaque ligne (bruit de ligne du capteur)
     greenBalance:  true,          // égalise localement les deux verts Bayer (déséquilibre Gr/Gb)
     greenRel:      0.08,          // écart toléré pour l'égalisation : 8 % du niveau + 4 σ
@@ -76,7 +78,7 @@ export const DSO_DEFAULTS = {
     refCandidates: 5,             // la meilleure des N premières devient la référence
     maxHfrRatio:   0,             // rejet si HFR > (1 + valeur) × meilleur niveau vu (0 = jamais)
     maxElong:      0,             // rejet si allongement médian (starShape) > valeur (0 = jamais)
-    lineReject:    true,          // rejet des images à lignes parasites (lecture corrompue)
+    lineReject:    true,          // lignes parasites (lecture corrompue) réparées, rejet si cela ne suffit pas
 };
 
 const INV16 = 1 / 65535;
@@ -503,6 +505,62 @@ function rowBandingCPU(raw, w, h, hist = null) {
         }
     }
     return { fixed: out, maxOff };
+}
+
+/**
+ * Lignes parasites (lecture corrompue, IMX290 du Pi : grappes de 3 à 5 lignes
+ * criblées de pixels très clairs, jusqu'à une centaine de lignes par image) :
+ * écart de chaque pixel à la moyenne des lignes de même couleur à ±step ;
+ * une ligne est parasite si la part de ses pixels à plus de 3 σ au-dessus
+ * dépasse nettement celle des autres lignes (médiane + max(5 MAD, 2 %)),
+ * ainsi que les lignes voisines de la grappe un peu moins touchées.
+ * Elle est remplacée par l'interpolation des lignes saines de même couleur
+ * les plus proches. Sans cela les pointillés passent pour des centaines
+ * d'étoiles alignées et l'image entière est perdue. Au-delà d'un tiers de
+ * lignes touchées : rien n'est réparé (le rejet décide).
+ */
+function repairLinesCPU(raw, w, h, step) {
+    if (h < 6 * step) return { fixed: raw, rows: 0 };
+    const d = (x, y) => raw[y * w + x] - 0.5 * (raw[(y - step) * w + x] + raw[(y + step) * w + x]);
+    const sample = [];
+    for (let i = 0; i < 20000; i++) {
+        const x = (i * 7919) % w, y = step + (i * 104729) % (h - 2 * step);
+        sample.push(Math.abs(d(x, y)));
+    }
+    const lim = 3 * 1.4826 * (median(sample) || 1);
+    const frac = new Float32Array(h);
+    for (let y = step; y < h - step; y++) {
+        let n = 0;
+        for (let x = 0; x < w; x++) if (d(x, y) > lim) n++;
+        frac[y] = n / w;
+    }
+    const inner = Array.from(frac.subarray(step, h - step));
+    const m = median(inner), mad = 1.4826 * median(inner.map((v) => Math.abs(v - m)));
+    const bad = new Uint8Array(h);
+    let rows = 0;
+    for (let y = step; y < h - step; y++) if (frac[y] > m + Math.max(5 * mad, 0.02)) bad[y] = 1;
+    // bords des grappes, moins touchés : lignes voisines nettement au-dessus du lot
+    const edge = m + Math.max(2 * mad, 0.005);
+    for (let grow = true; grow;) {
+        grow = false;
+        for (let y = step; y < h - step; y++)
+            if (!bad[y] && frac[y] > edge && (bad[y - 1] || bad[y + 1])) { bad[y] = 1; grow = true; }
+    }
+    for (let y = 0; y < h; y++) rows += bad[y];
+    if (!rows || rows > h / 3) return { fixed: raw, rows: 0 };
+    const out = new Uint16Array(raw);
+    for (let y = 0; y < h; y++) {
+        if (!bad[y]) continue;
+        let a = y - step, b = y + step;
+        while (a >= 0 && bad[a]) a -= step;
+        while (b < h && bad[b]) b += step;
+        if (a < 0 && b >= h) continue;
+        const ra = a >= 0 ? a : b, rb = b < h ? b : a;
+        const t = ra === rb ? 0 : (y - ra) / (rb - ra);
+        for (let x = 0; x < w; x++)
+            out[y * w + x] = Math.round((1 - t) * raw[ra * w + x] + t * raw[rb * w + x]);
+    }
+    return { fixed: out, rows };
 }
 
 function greenEqCPU(raw, w, h, cmap, thr, rel, black) {
@@ -981,10 +1039,14 @@ export class DsoStacker {
         const isBayer = this.layout === 'bayer';
 
         // 0. bruit de ligne, plan par plan (CPU, avant envoi au GPU)
-        let banding = 0;
+        let banding = 0, lines = 0;
         const planes = [];
         for (let k = 0; k < np; k++) {
             let pl = data.subarray(k * n, (k + 1) * n);
+            if (o.lineReject) {
+                const r = repairLinesCPU(pl, w, h, isBayer ? 2 : 1);
+                pl = r.fixed; lines = Math.max(lines, r.rows);
+            }
             if (o.rowBanding) {
                 this.rowHist[k] ??= { sum: new Float64Array(2 * h), cnt: new Uint32Array(2 * h) };
                 const r = rowBandingCPU(pl, w, h, this.rowHist[k]);
@@ -1061,7 +1123,7 @@ export class DsoStacker {
         const lineFrac = lineFraction(stars);
         const shape = starShape(planes, w, h, stars);
         const hfr = shape.hfr, elong = shape.elong;
-        const report = { stars: stars.length, fwhm, hfr, elong, lineFrac, background: bg, timing };
+        const report = { stars: stars.length, fwhm, hfr, elong, lineFrac, lines, background: bg, timing };
         // 4. tri qualité : lignes parasites, puis forme des étoiles
         if (o.lineReject && lineFrac > 0.3)
             return { ...report, accepted: false, reason: `image corrompue (lignes parasites)` };
@@ -1087,7 +1149,7 @@ export class DsoStacker {
         } else {
             const minInliers = Math.max(o.minStars,
                 Math.ceil(o.minInlierFrac * Math.min(stars.length, this.ref.stars.length)));
-            const m = matchStars(this.ref.stars, stars, { model: o.model, minInliers }, this.prior);
+            const m = matchStars(this.ref.stars, stars, { model: o.model, minInliers, maxScaleDev: o.scaleTol }, this.prior);
             timing.match = performance.now() - t; t = performance.now();
             if (!m.ok || m.inliers < minInliers)
                 return { ...report, accepted: false, reason: `alignement impossible (${m.inliers}/${stars.length} étoiles)` };

@@ -96,7 +96,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <input type="checkbox" id="quality-on" checked>
         </div>
         <div class="field check">
-          <label for="line-reject" title="Rejette une image dont la lecture est corrompue (lignes de pixels aberrants, vues comme des centaines d'étoiles alignées). Indépendant du tri HFR/allongement. Modifiable pendant l'empilement">Rejeter les lignes parasites</label>
+          <label for="line-reject" title="Lecture corrompue (lignes de pixels aberrants, vues comme des centaines d'étoiles alignées) : les lignes touchées sont remplacées par leurs voisines saines de même couleur ; l'image n'est rejetée que si cela ne suffit pas. Indépendant du tri HFR/allongement. Modifiable pendant l'empilement">Réparer les lignes parasites</label>
           <input type="checkbox" id="line-reject" checked>
         </div>
         <div class="slider">
