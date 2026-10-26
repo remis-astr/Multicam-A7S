@@ -27,11 +27,13 @@ zone la plus nette ; la force mélange le résultat à la couche d'origine.
 gradient=1 : retrait du gradient (minicam/gradient.py, modèle gradnet.onnx,
 calculé sur le CPU), en premier, avant les étoiles et le débruitage.
 
-    GET  /npu/luckydn                      -> {"available": bool}
-    POST /npu/luckydn?w=&h=                corps : empilement RVB du Lucky Stack,
+    GET  /npu/luckydn                      -> {"available": bool, "sharp": bool}
+    POST /npu/luckydn?w=&h=&sharp=0        corps : empilement RVB du Lucky Stack,
                                            float32 little-endian, h×w×3
-         -> correction float32 h×w×3 à lui ajouter (minicam/luckydn.py) ;
-            en-tête X-Luckydn-Info (échelle, temps CPU/NPU en ms).
+         -> correction du débruitage float32 h×w×3 (minicam/luckydn.py) ;
+            sharp=1 : suivie de la correction de netteté de l'image débruitée
+            (luckysharp.nb, en-tête X-Luckydn-Layers: sharp), dosée par la
+            page ; en-tête X-Luckydn-Info (temps NPU en ms).
 
 sigma = bruit temporel de l'empilement pour les 4 cases de la cellule Bayer
 (y, x) = 00, 01, 10, 11 (σ d'une pose / √N, mesuré par l'empileur du
@@ -57,6 +59,7 @@ STACKDN_MODEL = Path(__file__).resolve().parents[3] / "npu" / "stackdn.nb"
 STARNET_MODEL = Path(__file__).resolve().parents[3] / "npu" / "starnet.nb"
 GRADNET_MODEL = Path(__file__).resolve().parents[3] / "npu" / "gradnet.onnx"
 LUCKYDN_MODEL = Path(__file__).resolve().parents[3] / "npu" / "luckydn.nb"
+LUCKYSHARP_MODEL = Path(__file__).resolve().parents[3] / "npu" / "luckysharp.nb"
 _dn = None
 _ld = None
 _sl = None
@@ -99,18 +102,18 @@ def _lucky():
     with _dn_lock:
         if _ld is None:
             from minicam.luckydn import LuckyDenoiser
-            _ld = LuckyDenoiser(str(LUCKYDN_MODEL))
+            _ld = LuckyDenoiser(str(LUCKYDN_MODEL), str(LUCKYSHARP_MODEL) if LUCKYSHARP_MODEL.exists() else None)
             log.info("débruiteur Lucky chargé (%s)", LUCKYDN_MODEL)
         return _ld
 
 
 @router.get("/npu/luckydn")
 async def luckydn_status() -> dict:
-    return {"available": LUCKYDN_MODEL.exists()}
+    return {"available": LUCKYDN_MODEL.exists(), "sharp": LUCKYDN_MODEL.exists() and LUCKYSHARP_MODEL.exists()}
 
 
 @router.post("/npu/luckydn")
-async def luckydn(request: Request, w: int, h: int) -> Response:
+async def luckydn(request: Request, w: int, h: int, sharp: int = 0) -> Response:
     if not LUCKYDN_MODEL.exists():
         raise HTTPException(503, "modèle luckydn.nb absent")
     body = await request.body()
@@ -118,12 +121,16 @@ async def luckydn(request: Request, w: int, h: int) -> Response:
         raise HTTPException(400, f"corps de {len(body)} octets, {12 * w * h} attendus (h×w×3 float32)")
     rgb = np.frombuffer(body, "<f4").reshape(h, w, 3)
     try:
-        delta, info = await asyncio.to_thread(lambda: _lucky().rgb_correction(rgb))
+        delta, sd, info = await asyncio.to_thread(lambda: _lucky().process(rgb, bool(sharp)))
     except Exception as e:                       # noqa: BLE001
         log.exception("débruitage Lucky")
         raise HTTPException(500, str(e)) from e
-    return Response(content=delta.astype("<f4").tobytes(), media_type="application/octet-stream",
-                    headers={"X-Luckydn-Info": json.dumps(info)})
+    headers = {"X-Luckydn-Info": json.dumps(info)}
+    content = delta.astype("<f4").tobytes()
+    if sd is not None:
+        content += sd.astype("<f4").tobytes()
+        headers["X-Luckydn-Layers"] = "sharp"
+    return Response(content=content, media_type="application/octet-stream", headers=headers)
 
 
 @router.get("/npu/stackdn")

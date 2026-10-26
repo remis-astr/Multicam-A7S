@@ -21,3 +21,7 @@ StreakNet et le débruiteur temporel ont été appris le 21/10/2026 sur des nuit
   int16 virgule fixe, empilement fond retiré ramené à 0–16), appris le 26/10/2026 en Noise2Noise sur des
   demi-empilements de vidéos de planètes et de la Lune (Pi, SharpCap, ser-player, BiggSky Quick Start Data de
   David Richards) ; exact sur le NPU (58 ms par tuile). Page Lucky Stack : « Débruiter (NPU de la carte) ».
+- luckysharp.nb : netteté apprise du Lucky Stack v2 (même format que luckydn.nb, appliquée à l'image débruitée),
+  appris le 26/10/2026 sur des scènes synthétiques tirées d'images de sondes et de Hubble (domaine public ou
+  CC BY, crédits dans ref_net/CREDITS.tsv) floutées par une PSF Airy + turbulence résiduelle ; exact sur le NPU
+  (100 ms par tuile). Page Lucky Stack : curseur « Netteté apprise », dosé sans recalcul.
