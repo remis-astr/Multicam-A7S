@@ -25,4 +25,9 @@ StreakNet et le débruiteur temporel ont été appris le 21/10/2026 sur des nuit
   appris le 26/10/2026 sur des scènes synthétiques tirées d'images de sondes et de Hubble (domaine public ou
   CC BY, crédits dans ref_net/CREDITS.tsv) floutées par une PSF Airy + turbulence résiduelle ; exact sur le NPU
   (96 ms par tuile) ; v3 : flous jusqu'à σ 5 px, vidéos encodées en gamma (Pi, MP4). Page Lucky Stack :
-  curseur « Netteté apprise », dosé sans recalcul. luckysharp_gen.nb (« Détails inventés ») : à venir (v4).
+  curseur « Netteté apprise », dosé sans recalcul.
+- luckysharp_gen.nb : détails inventés du Lucky Stack v5 (même format, même entrée que luckysharp.nb), ce qui
+  manque à la v3 : appris le 27/10/2026 en ajout à la v3 figée, fidélité sur le passe-bas seulement, énergie locale
+  des détails égale à celle des références, discriminateur conditionnel introduit progressivement. Rend l'énergie
+  des détails de la vraie image (≈ 0,9 contre 0,3–0,7 pour la v3 seule) ; une partie est inventée. Page Lucky
+  Stack : curseur « Détails inventés ».

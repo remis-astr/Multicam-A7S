@@ -226,9 +226,11 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
   (`npu/luckysharp.nb`, 96 ms par tuile), curseur du même nom : U-Net appris à
   défaire le flou d'un empilement Lucky (diffraction, turbulence résiduelle
   jusqu'à σ 5 px, vidéos linéaires ou encodées en gamma) sur des images de
-  sondes et de Hubble ramenées à l'échantillonnage de l'A7S. Un second curseur,
-  « Détails inventés » (modèle génératif `npu/luckysharp_gen.nb`), s'activera
-  quand ce modèle sera installé.
+  sondes et de Hubble ramenées à l'échantillonnage de l'A7S. **Détails
+  inventés** (`npu/luckysharp_gen.nb`, 96 ms par tuile), second curseur qui
+  s'ajoute à la netteté : modèle génératif appris en complément de la netteté
+  apprise, fidèle sur les grandes structures, qui rend la quantité de détails
+  fins des images de référence (une partie est inventée ; à doser, vers 50 %).
   Données d'apprentissage : vidéos personnelles, ser-player (Jupiter, Mars),
   **BiggSky Quick Start Data (David Richards)** ; références : Wikimedia
   Commons, domaine public (NASA, JPL, SSI, LROC, MSSS, ESA/Hubble) ou CC BY
