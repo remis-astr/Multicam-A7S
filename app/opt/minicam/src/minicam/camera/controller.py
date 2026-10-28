@@ -14,7 +14,7 @@ import numpy as np
 from minicam.config import load_config, read_state, write_state
 from minicam.camera.request import FrameRequest
 from minicam.camera.sensors import (HCG_CTRL, HDR_EXP_MIN_LINES, HDR_GAIN_MAX, SENSOR_PROFILES, WDR_CTRL,
-                                    RawMode, bits_from_format, get_sensor_profile, hdr_linear_lut)
+                                    RawMode, bits_from_format, flipped_bayer, get_sensor_profile, hdr_linear_lut)
 from minicam.camera.v4l2cam import (V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L2Camera, find_sensor,
                                     set_subdev_ctrl)
 
@@ -89,6 +89,7 @@ class CameraController:
         # ClearHDR (profile.clear_hdr) : RAW12 compressé par le capteur,
         # linéarisé ici en 16 bits (hdr_linear_lut) dès la capture
         self.hdr: bool = bool(state.get("hdr", False)) and self.profile.clear_hdr
+        self._orientation: int | None = self._read_orientation()
         self.gain: float = min(state.get("gain", cfg["camera"]["default_gain"]), self.gain_max)
         self.exposure_us: int = int(state.get("exposure_us", cfg["camera"]["default_exposure_ms"] * 1000))
         self.raw_mode: str = state.get("raw_mode", self.profile.raw_modes[0].name)
@@ -184,6 +185,11 @@ class CameraController:
 
     @property
     def bayer_pattern(self) -> str:
+        """Vrai ordre Bayer de l'image : celui du mode, tourné par
+        l'orientation si le capteur ne décale pas sa lecture (IMX477). La
+        capture V4L2 garde le code du driver (mode.bayer)."""
+        if self.profile.flip_bayer and self._orientation:
+            return flipped_bayer(self.current_mode.bayer, self._orientation)
         return self.current_mode.bayer
 
     def width_crop_x0(self) -> int:
@@ -211,6 +217,7 @@ class CameraController:
     # --- ouverture / fermeture -----------------------------------------------
     def open(self) -> None:
         with self._lock:
+            self._orientation = self._read_orientation()
             mode = self.current_mode
             cam = V4L2Camera(mode.size[0], mode.size[1], bayer=mode.bayer,
                              sensor_prefix=self.sensor + "_mipi",
@@ -440,6 +447,34 @@ class CameraController:
             self.open()
         self._persist()
         log.info("ClearHDR %s", "activé" if self.hdr else "désactivé")
+
+    @property
+    def orientation(self) -> int | None:
+        """Orientation lue à l'ouverture de la caméra (_read_orientation)."""
+        return self._orientation
+
+    def _read_orientation(self) -> int | None:
+        """Orientation lue dans le paramètre flip du driver (bit 0 miroir
+        horizontal, bit 1 miroir vertical, 3 = 180°), relative à l'image
+        normale du profil ; None si le capteur n'en a pas."""
+        base = self.profile.flip_base
+        if base is None:
+            return None
+        try:
+            with open(f"/sys/module/{self.sensor}_mipi/parameters/flip") as f:
+                return (int(f.read()) ^ base) & 3
+        except (OSError, ValueError):
+            return None
+
+    def reopen(self) -> None:
+        """Rouvre la caméra : le driver relit ses paramètres (flip) au
+        démarrage du flux."""
+        if self._cam is None:
+            self._orientation = self._read_orientation()
+            return
+        with self._lock:
+            self._stop_locked()
+        self.open()
 
     def _zone_line_min(self) -> int:
         """Longueur de ligne minimale du lien en cours (IMX327 : HMAX 2200 à

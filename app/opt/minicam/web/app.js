@@ -598,6 +598,9 @@ const elBtnSensorApply  = document.getElementById('btn-sensor-apply');
 const elSensorStatus    = document.getElementById('sensor-status');
 
 const elSensorCurrent   = document.getElementById('sensor-current');
+const elOrientBox       = document.getElementById('orientation-box');
+const elOrientSelect    = document.getElementById('orientation-select');
+const elOrientStatus    = document.getElementById('orientation-status');
 
 async function _sensorRefresh() {
   try {
@@ -615,8 +618,32 @@ async function _sensorRefresh() {
     elSensorSelect.value = j.overlay || j.sensor || '';
     elSensorCurrent.textContent = `En service : ${j.sensor ? label(j.sensor) : 'aucun capteur détecté'}`
       + (j.overlay && j.overlay !== j.sensor ? ` — overlay actif : ${label(j.overlay)}` : '');
+    elOrientBox.hidden = j.orientation == null;
+    if (j.orientation != null) elOrientSelect.value = String(j.orientation);
   } catch (_) {}
 }
+
+elOrientSelect.addEventListener('change', async () => {
+  const orientation = Number(elOrientSelect.value);
+  elOrientSelect.disabled = true;
+  elOrientStatus.textContent = 'Changement en cours…';
+  try {
+    const r = await fetch('/system/orientation', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ orientation }),
+    });
+    const j = await r.json();
+    elOrientStatus.textContent = j.ok
+      ? `Orientation : ${elOrientSelect.selectedOptions[0].textContent}`
+      : `Erreur : ${j.detail}`;
+    if (!j.ok) _sensorRefresh();
+  } catch (e) {
+    elOrientStatus.textContent = `Erreur : ${e}`;
+    _sensorRefresh();
+  }
+  elOrientSelect.disabled = false;
+});
 
 elBtnSensorApply.addEventListener('click', async () => {
   const sensor = elSensorSelect.value;

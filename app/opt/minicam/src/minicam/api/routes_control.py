@@ -390,7 +390,44 @@ async def system_sensor_status(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "detail": f"{_SENSOR_TOOL} : {e}"}, status_code=500)
     camera = getattr(request.app.state, "camera", None)
     return JSONResponse({"ok": True, "sensor": getattr(camera, "sensor", None), "overlay": active,
-                         "sensors": available, "labels": _SENSOR_LABELS})
+                         "sensors": available, "labels": _SENSOR_LABELS,
+                         "orientation": camera.orientation if camera else None})
+
+
+class _OrientationBody(BaseModel):
+    orientation: int
+
+
+_FLIP_TOOL = "/usr/local/sbin/minicam-sensor-flip"
+
+
+@router.post("/system/orientation")
+async def system_orientation_set(request: Request, body: _OrientationBody) -> JSONResponse:
+    """Orientation de l'image (0 normale, 1 miroir horizontal, 2 miroir
+    vertical, 3 = 180°) faite par le capteur : paramètre flip du driver,
+    gardé dans /etc/modprobe.d, puis caméra rouverte."""
+    camera = request.app.state.camera
+    base = camera.profile.flip_base
+    if base is None:
+        return JSONResponse({"ok": False, "detail": f"{camera.sensor} : orientation non disponible"},
+                            status_code=400)
+    if body.orientation not in range(4):
+        return JSONResponse({"ok": False, "detail": "orientation 0 à 3"}, status_code=400)
+    busy = _zone_busy(request.app)
+    if busy:
+        return JSONResponse({"ok": False, "detail": busy}, status_code=409)
+    flip = body.orientation ^ base
+    r = subprocess.run(["sudo", "-n", _FLIP_TOOL, camera.sensor, str(flip)],
+                       capture_output=True, text=True, timeout=10)
+    if r.returncode != 0:
+        return JSONResponse({"ok": False, "detail": (r.stderr or r.stdout).strip()}, status_code=500)
+    try:
+        await asyncio.get_event_loop().run_in_executor(None, camera.reopen)
+    except Exception as e:  # noqa: BLE001 — caméra qui ne rouvre pas
+        log.error("orientation : %s", e)
+        return JSONResponse({"ok": False, "detail": str(e)}, status_code=500)
+    log.info("Orientation %d (flip %d)", body.orientation, flip)
+    return JSONResponse({"ok": True, "orientation": camera.orientation})
 
 
 @router.post("/system/sensor")

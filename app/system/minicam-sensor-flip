@@ -1,0 +1,23 @@
+#!/bin/sh
+# Readout orientation of a sensor driver for Multicam: "flip" module
+# parameter (bit 0 horizontal, bit 1 vertical, 3 = 180 degrees), kept in
+# /etc/modprobe.d for the next boots and set now in /sys/module (the driver
+# takes it at the next stream on). Called through sudo by the service; only
+# these drivers and values are accepted.
+#   minicam-sensor-flip imx327 3
+set -e
+case "$1" in
+imx327|imx462|imx477|imx585|imx678|imx662) s=$1 ;;
+*) echo "usage: minicam-sensor-flip imx327|imx462|imx477|imx585|imx678|imx662 0|1|2|3" >&2; exit 2 ;;
+esac
+case "$2" in
+0|1|2|3) v=$2 ;;
+*) echo "usage: minicam-sensor-flip imx327|imx462|imx477|imx585|imx678|imx662 0|1|2|3" >&2; exit 2 ;;
+esac
+m=${s}_mipi
+printf '# Readout orientation (Multicam, page Systeme): bit 0 horizontal, bit 1 vertical\noptions %s flip=%s\n' "$m" "$v" \
+	> "/etc/modprobe.d/minicam-$s-flip.conf"
+p=/sys/module/$m/parameters/flip
+if [ -e "$p" ]; then echo "$v" > "$p"; fi
+sync
+echo "$m flip=$v"

@@ -155,6 +155,15 @@ class SensorProfile:
     hcg_threshold: float | None = None
     # ClearHDR available (starvis2 driver, IMX585): see WDR_CTRL
     clear_hdr: bool = False
+    # Readout orientation by the driver's "flip" module parameter (bit 0
+    # horizontal, bit 1 vertical): value of the parameter for the
+    # "normal" image of this profile. None = no orientation choice.
+    flip_base: int | None = None
+    # The Bayer order follows the flip (the sensor reads the same pixels in
+    # the other direction): RawMode.bayer is then the order at flip_base,
+    # turned by flipped_bayer(). False when the sensor shifts its readout to
+    # keep the order (Sony STARVIS: IMX327, measured).
+    flip_bayer: bool = False
 
     def get_raw_mode(self, name: str) -> RawMode:
         for m in self.raw_modes:
@@ -224,6 +233,8 @@ IMX327 = SensorProfile(
         hw_x=False, crop_step=2, line_min_slow=4400,
     ),
     hcg_threshold=3.0,
+    # RGGB kept in the four orientations (measured 2026-10-28)
+    flip_base=0,
 )
 
 # Same 1920x1080 2.9µm-pixel family as the IMX327, driven by the very same
@@ -242,6 +253,7 @@ IMX462 = SensorProfile(
     dtoverlay="imx462,clock-frequency=74250000",
     black_level=3840,
     zone=IMX327.zone,
+    flip_base=0,
 )
 
 # Cubie A7S: driver imx477_mipi (drivers/imx477 of the A7S repo, the Pi
@@ -329,6 +341,10 @@ IMX477 = SensorProfile(
         ctrl_crop=(0x0098290A, 0x0098290B), ctrl_roi=(0x0098290C, 0x0098290D),
         clock_hz=840e6, line_clk_per_bit=840 / 1800, line_extra=500, line_min=5932, vblank=48,
     ),
+    # driver default flip=3 (BGGR, the Pi's orientation) = "normal"; the
+    # Pi driver's codes per flip: RGGB, GRBG, GBRG, BGGR (Bayer follows)
+    flip_base=3,
+    flip_bayer=True,
 )
 
 # Starvis 2 sensors (IMX585/IMX678/IMX662) on the Cubie A7S: drivers
@@ -386,6 +402,8 @@ IMX585 = SensorProfile(
     zone=_starvis2_zone((3840, 2160), 2200, 2250, hmax_min=480),
     hcg_threshold=19.0,
     clear_hdr=True,
+    # starvis2 flip (0x3020/0x3021): Bayer and crop direction to measure
+    flip_base=0,
 )
 
 IMX678 = SensorProfile(
@@ -397,6 +415,7 @@ IMX678 = SensorProfile(
     dtoverlay="imx678,2lane",
     black_level=3200,
     zone=_starvis2_zone((3840, 2160), 2200, 2250),
+    flip_base=0,
 )
 
 IMX662 = SensorProfile(
@@ -413,7 +432,19 @@ IMX662 = SensorProfile(
     dtoverlay="imx662,2lane",
     black_level=3200,
     zone=_starvis2_zone((1920, 1080), 1980, 1250),
+    flip_base=0,
 )
+
+def flipped_bayer(pattern: str, orientation: int) -> str:
+    """Bayer order ("BGGR"…) after a mirror: bit 0 left-right, bit 1
+    top-bottom."""
+    rows = [pattern[:2], pattern[2:]]
+    if orientation & 1:
+        rows = [r[::-1] for r in rows]
+    if orientation & 2:
+        rows = rows[::-1]
+    return "".join(rows)
+
 
 SENSOR_PROFILES: dict[str, SensorProfile] = {
     "imx327": IMX327,

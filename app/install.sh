@@ -11,9 +11,10 @@ cp -r opt/minicam/. /opt/minicam/
 if [ -d /usr/include/halide19 ]; then sh /opt/minicam/native/build.sh; fi
 chown -R radxa:radxa /opt/minicam
 install -m 644 etc/systemd/system/minicam-api.service /etc/systemd/system/
-# Limited root rights for the service: poweroff, clock and sensor overlay (sudo), LED (udev).
+# Limited root rights for the service: poweroff, clock, sensor overlay and orientation (sudo), LED (udev).
 install -m 755 system/minicam-settime /usr/local/sbin/minicam-settime
 install -m 755 system/minicam-select-sensor /usr/local/sbin/minicam-select-sensor
+install -m 755 system/minicam-sensor-flip /usr/local/sbin/minicam-sensor-flip
 visudo -cf system/minicam.sudoers
 install -m 440 system/minicam.sudoers /etc/sudoers.d/minicam
 # Sensor link at 891 Mbit/s (applied at the next boot; set now if idle).

@@ -303,6 +303,19 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 
         <div class="group-title">Capteur</div>
         <div id="sensor-current" class="sys-status"></div>
+        <div id="orientation-box" hidden>
+          <div class="field">
+            <label for="orientation-select">Orientation de l'image</label>
+            <select id="orientation-select">
+              <option value="0">Normale</option>
+              <option value="3">Retournée 180°</option>
+              <option value="1">Miroir gauche-droite</option>
+              <option value="2">Miroir haut-bas</option>
+            </select>
+          </div>
+          <p class="note">Faite par le capteur : aperçu, photos, SER et empilements sortent tous dans ce sens. 180° : capteur monté à l'envers, Newton. Miroir : renvoi coudé (lunette, Schmidt-Cassegrain). Après un changement, refaire la calibration du guidage.</p>
+          <div id="orientation-status" class="sys-status"></div>
+        </div>
         <div class="field">
           <label for="sensor-select">Capteur au prochain allumage</label>
           <select id="sensor-select"></select>

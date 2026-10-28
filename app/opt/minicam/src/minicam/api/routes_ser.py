@@ -134,7 +134,7 @@ class SerRecorder:
         def text(s: str) -> bytes:
             return s.encode("ascii", "replace")[:40].ljust(40, b"\0")
         return (b"LUCAM-RECORDER"
-                + struct.pack("<7i", 0, _COLOR_ID.get(self.mode.bayer, 0), 0,
+                + struct.pack("<7i", 0, _COLOR_ID.get(self.camera.bayer_pattern, 0), 0,
                               self.w, self.h, 16 if self.bits == 16 else 8, frames)
                 + text("") + text(f"{self.camera.sensor.upper()} Cubie A7S Multicam") + text("")
                 + struct.pack("<qq", self.local_ticks, self.utc_ticks))

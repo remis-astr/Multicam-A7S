@@ -82,6 +82,7 @@ carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique 
 | Éteindre depuis la page, LED | Oui |
 | Redémarrer depuis la page | **Non** : impossible sur cette carte (voir Pièges) |
 | Choix du capteur (page Système) | Oui : change l'overlay actif, puis arrêt et cycle d'alimentation |
+| Orientation de l'image (page Système) | Oui : normale, 180°, miroir gauche-droite ou haut-bas (capteur monté à l'envers, Newton, renvoi coudé), faite par le capteur (paramètre `flip` des drivers) : aperçu, photos, SER et empilements dans le même sens, sans redémarrage, gardée par capteur. Mesurée sur l'IMX327 (Bayer RGGB conservé) ; IMX462, IMX477 (Bayer recalculé, il suit le retournement), IMX585/678/662 : non mesurés |
 | Wi-Fi client, mode INDI | Masqués : propres au Pi |
 | IMX477 (caméra HQ) | Oui : 13 modes aux cadences calculées, 12 Mpx en RAW ; **zone capteur** : fenêtre déplacée sur le capteur pendant le flux (clic sur l'aperçu), zone libre 256×128…4048×3040 (804 i/s en 256×128, 227 i/s en 832×576) |
 | Zone capteur IMX327/IMX462 | Oui : bandes 540/480 centrées et déplaçables pendant le flux (lignes sur le capteur, largeur en logiciel), hauteur libre 64…1080 (544 i/s en 1920×64) |
@@ -127,7 +128,9 @@ et les champs sont dans le bon sens.
 
 **Page Système** : pas de redémarrage logiciel (remplacé par une note) ; le
 choix du capteur active l'overlay voulu (`minicam-select-sensor`) puis éteint
-la carte, à rallumer par un cycle d'alimentation ; pas de gestion Wi-Fi client (wlan0 sert au point
+la carte, à rallumer par un cycle d'alimentation ; l'orientation de l'image
+passe par `minicam-sensor-flip` (sudo limité : `/etc/modprobe.d/minicam-<capteur>-flip.conf`
+et `/sys/module/<capteur>_mipi/parameters/flip`), puis la caméra est rouverte ; pas de gestion Wi-Fi client (wlan0 sert au point
 d'accès), pas de mode INDI. Le bouton LED pilote les deux LED de la carte
 (verte « sys » et bleue « user »).
 
