@@ -15,7 +15,7 @@ directe** du VIN Allwinner et un **rendu couleur logiciel** (OpenCV, Halide).
 540p, 480p) et **IMX477** (caméra HQ, 13 modes jusqu'à 4056×3040) validés
 de bout en bout. Mise à jour du 23 octobre : **IMX585** (module Soho Enterprise) validé :
 tous les modes, zone capteur, bascule LCG/HCG automatique et ClearHDR. Drivers
-IMX462, IMX678 et IMX662 écrits, pas encore essayés sur la carte. Timelapse allsky avec vidéo MP4, débruitage sur le
+IMX462 et IMX662 écrits, pas encore essayés sur la carte ; **IMX678 validé le 30 octobre** (voir le tableau). Timelapse allsky avec vidéo MP4, débruitage sur le
 NPU et détection des traînées sur la carte. Mise à jour du 21 octobre :
 détection des traînées et débruitage temporel par réseaux appris, sur le NPU.
 Mise à jour du 25 octobre : traitements du **Live Stack** sur la carte (débruitage NPU, retrait des
@@ -90,7 +90,8 @@ carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique 
 | IMX327 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×3 (HCG ×2,535 mesuré sur le module Innomaker, sans saut de luminosité), environ 26 % de bruit de lecture en moins à gain égal, gain jusqu'à ×162, pastille LCG/HCG à côté du gain |
 | IMX585 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×19 (HCG ×5,85, sans saut de luminosité mesuré), gain jusqu'à ×374, pastille LCG/HCG à côté du gain |
 | IMX585 : ClearHDR | Case à côté du gain : fusion HG/LG sur le capteur, RAW12 compressé puis linéarisé en 16 bits par Multicam (FITS, SER), cadence moitié (binné 30 i/s), gain ≤ ×15,85. Le RAW16 linéaire du Pi est impossible : le TDM de l'A733 n'accepte que 8/10/12 bits |
-| IMX462, IMX678, IMX662 | Drivers et overlays prêts (mêmes contrôles de zone que l'IMX585 pour l'IMX678/662), non essayés |
+| IMX678 (module Soho Enterprise SE678MBD-C) | Oui, **en 4 voies** (`/etc/modprobe.d/imx678-mipi.conf`) : 3840×2160 30 i/s, 1916×1080 115 i/s, 1280×720 167 i/s, 640×480 237 i/s, binné 30 i/s (2 voies : 15 / 58 / 125 / 237 / 15) ; Bayer RGGB dans les 4 orientations ; bascule LCG/HCG automatique dès ×8 (HCG ×2,48), gain jusqu'à ×159. Module alimenté en 5 V à part (allumé avant ou avec la carte, jamais à chaud). **Bandes horizontales à gain élevé**, alimentation du module soupçonnée, en cours |
+| IMX462, IMX662 | Drivers et overlays prêts, non essayés |
 
 ---
 
@@ -475,7 +476,8 @@ Sur la carte, IMX327 en RAW 12 bits :
   sur l'IMX327 ; jamais essayé.
 - **Redémarrage logiciel** : test décisif non fait (retirer les modes UHS de
   la SD dans le device tree de base).
-- **IMX462, IMX678, IMX662** : à essayer sur la carte.
+- **IMX462, IMX662** : à essayer sur la carte.
+- **IMX678** : bandes horizontales à gain élevé (alimentation du module à refaire), continuité du signal à la bascule HCG et binné rapide à mesurer sous lumière continue.
 - **IMX585** : bruit de lecture LCG/HCG et dynamique ClearHDR à mesurer dans
   le noir ; nombre d'images de transition du déplacement de fenêtre (avec un
   objectif) ; nappe : un contact mal engagé côté module donne une voie MIPI

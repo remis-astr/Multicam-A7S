@@ -411,10 +411,14 @@ IMX678 = SensorProfile(
     raw_modes=_STARVIS2_4K_MODES,
     raw_size=(3840, 2160),
     raw_format="SRGGB12_CSI2P",
-    gain_max=64.0,
+    # effective gain: analog x64 x HCG factor 2.48 (measured 2026-10-30,
+    # tools/starvis2/bench.py hcg), HCG from x8 = lowest HCG analog gain
+    # (x3.24) x 2.48; Bayer RGGB in the four flips (measured)
+    gain_max=159.0,
     dtoverlay="imx678,2lane",
     black_level=3200,
     zone=_starvis2_zone((3840, 2160), 2200, 2250),
+    hcg_threshold=8.0,
     flip_base=0,
 )
 
