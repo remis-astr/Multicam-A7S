@@ -33,15 +33,19 @@ n'est pas retenu. Au-delà de ces 10 poses, une carte de fréquentation qui
 s'efface lentement (demi-vie ≈ 350 poses) rejette les traînées qui tombent
 là où beaucoup d'autres ont été vues (nuit du 29/10 près d'un arbre : 95 %
 des 13 000 fausses traînées de l'arbre retirées, les 11 vraies gardées).
+Une zone d'exclusion dessinée dans la page Timelapse (`exclude`) retire
+en plus, dès la première pose, les traînées dont la moitié du tracé y tombe.
 Mesuré le 21/10 sur les poses
 IMX327 du Pi Zero : 0,03–0,04 fausse détection par pose pour les segments
 forts. Hough reste le secours sans modèle.
 """
 from __future__ import annotations
 
+import ctypes
 import math
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -57,6 +61,42 @@ NET_WEAK = (0.5, 12)
 # s'efface de HEAT_DECAY par pose (demi-vie ≈ 350 poses) ; une traînée dont
 # au moins la moitié du tracé passe sur des cases ≥ HEAT_BUSY est rejetée.
 HEAT_CELL, HEAT_DECAY, HEAT_BUSY = 32, 0.998, 1.0
+
+
+# Calculs par pixel autour de StreakNet en Halide (native/streakprep_gen.cpp,
+# compilé sur la carte par native/build.sh) : mêmes résultats que le code
+# numpy ci-dessous, qui reste le secours sans la bibliothèque. 4K : ≈ 330 ms
+# de numpy par pose.
+_NATIVE_LIB = Path(__file__).resolve().parents[3] / "native" / "libstreakprep.so"
+_native = None          # bibliothèque chargée, False si absente
+USE_NATIVE = True       # False : numpy seul (comparaisons)
+
+
+def _lib():
+    global _native
+    if not USE_NATIVE:
+        return None
+    if _native is None:
+        try:
+            lib = ctypes.CDLL(str(_NATIVE_LIB))
+            P, I, F = ctypes.c_void_p, ctypes.c_int, ctypes.c_float
+            lib.streak_gray_run.argtypes = [P, I, I, I, P]
+            lib.streak_bg_run.argtypes = [P] * 6 + [I, I, P, P]
+            lib.streak_feat_run.argtypes = [P, P, P, I, I, F, F, F, F, P]
+            _native = lib
+        except OSError:
+            _native = False
+    return _native or None
+
+
+def _ptr(a: np.ndarray) -> int:
+    assert a.flags.c_contiguous
+    return a.ctypes.data
+
+
+def _run(status: int, what: str) -> None:
+    if status != 0:
+        raise RuntimeError(f"Halide {what} : statut {status}")
 
 
 def median5(a, b, c, d, e) -> np.ndarray:
@@ -143,27 +183,66 @@ def segments(prob: np.ndarray, thresh: float = 0.5, min_px: int = 10,
              min_len: float = 12.0) -> list:
     """Carte de probabilité (demi-rés.) -> segments (x1, y1, x2, y2, score)
     en demi-résolution : composantes connexes allongées, droite par ACP."""
-    mask = (prob > thresh).astype(np.uint8)
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    return _components(prob > thresh, lambda ys, xs: prob[ys, xs], min_px, min_len)
+
+
+def segments_logit(logit: np.ndarray, thresh: float = 0.5, min_px: int = 10,
+                   min_len: float = 12.0) -> list:
+    """Comme segments(), depuis les logits du réseau : la sigmoïde n'est
+    calculée que sur les pixels retenus (4K : 25 ms de moins par pose)."""
+    t = math.log(thresh / (1 - thresh))
+    return _components(logit > t, lambda ys, xs: 1 / (1 + np.exp(-logit[ys, xs].astype(np.float64))),
+                       min_px, min_len)
+
+
+def _components(mask: np.ndarray, values, min_px: int, min_len: float) -> list:
+    """Composantes connexes du masque -> segments, toutes à la fois : moments
+    par bincount, axe principal par la matrice de covariance 2×2 (mêmes
+    longueur, largeur et extrémités que l'ACP par SVD de chaque composante,
+    sans boucle Python par composante)."""
+    m8 = mask.astype(np.uint8)
+    n, lab = cv2.connectedComponents(m8, connectivity=8)
+    if n <= 1:
+        return []
+    idx = np.flatnonzero(m8)
+    k = lab.ravel()[idx]
+    ys, xs = np.divmod(idx, mask.shape[1])
+    cnt = np.bincount(k, minlength=n).astype(np.float64)
+    big = cnt >= min_px
+    big[0] = False
+    sel = big[k]
+    ys, xs, k = ys[sel], xs[sel], k[sel]
+    if not len(k):
+        return []
+    fx, fy = xs.astype(np.float64), ys.astype(np.float64)
+    c = np.maximum(cnt, 1)
+    cx = np.bincount(k, fx, n) / c
+    cy = np.bincount(k, fy, n) / c
+    dx, dy = fx - cx[k], fy - cy[k]
+    sxx = np.bincount(k, dx * dx, n)
+    syy = np.bincount(k, dy * dy, n)
+    sxy = np.bincount(k, dx * dy, n)
+    # valeurs propres de [[sxx, sxy], [sxy, syy]] (= carrés des valeurs singulières)
+    half = np.sqrt(((sxx - syy) / 2) ** 2 + sxy ** 2)
+    l1 = (sxx + syy) / 2 + half
+    l2 = np.maximum((sxx + syy) / 2 - half, 0.0)
+    ang = 0.5 * np.arctan2(2 * sxy, sxx - syy)
+    ux, uy = np.cos(ang), np.sin(ang)
+    proj = dx * ux[k] + dy * uy[k]
+    pmin = np.full(n, np.inf)
+    pmax = np.full(n, -np.inf)
+    np.minimum.at(pmin, k, proj)
+    np.maximum.at(pmax, k, proj)
+    score = np.bincount(k, values(ys, xs), n) / c
     out = []
-    for k in range(1, n):
-        if stats[k, cv2.CC_STAT_AREA] < min_px:
-            continue
-        x0, y0, w, h = (int(v) for v in stats[k, :4])
-        ys, xs = np.nonzero(lab[y0:y0 + h, x0:x0 + w] == k)
-        ys, xs = ys + y0, xs + x0
-        pts = np.stack([xs, ys], 1).astype(np.float32)
-        c = pts.mean(0)
-        _, sv, vt = np.linalg.svd(pts - c, full_matrices=False)
-        d = vt[0]
-        proj = (pts - c) @ d
-        length = float(proj.max() - proj.min())
-        width = sv[1] / math.sqrt(len(pts)) if len(sv) > 1 else 0.0
+    for j in np.nonzero(big)[0]:
+        length = pmax[j] - pmin[j]
+        width = math.sqrt(l2[j] / cnt[j])
         if length < min_len or width > 0.25 * length:
             continue
-        p1, p2 = c + proj.min() * d, c + proj.max() * d
-        out.append((float(p1[0]), float(p1[1]), float(p2[0]), float(p2[1]),
-                    float(prob[ys, xs].mean())))
+        out.append((float(cx[j] + pmin[j] * ux[j]), float(cy[j] + pmin[j] * uy[j]),
+                    float(cx[j] + pmax[j] * ux[j]), float(cy[j] + pmax[j] * uy[j]),
+                    float(score[j])))
     return out
 
 
@@ -186,9 +265,13 @@ class Streak:
 class StreakDetector:
     def __init__(self, window: int = 5, k_sigma: float = 5.0, min_len: int = 40,
                  hough_thresh: int = 30, max_gap: int = 6, scale: int = 2,
-                 crop_size: int = 96, max_per_frame: int = 20, model=None) -> None:
+                 crop_size: int = 96, max_per_frame: int = 20, model=None,
+                 big_model: str | None = None) -> None:
         """model : StreakNet sur le NPU (minicam.allsky.npu.NbgModel, ou tout
-        objet avec run(uint8 1×C×H×W) -> logits et in_shape) ; None = Hough."""
+        objet avec run(uint8 1×C×H×W) -> logits et in_shape) ; None = Hough.
+        big_model : chemin du même réseau à plus grande entrée (1088×1920),
+        chargé à la première image qu'il prend en une passe et que `model`
+        couvrirait en plusieurs tuiles (4K : 1 passe au lieu de 9)."""
         self.window = window
         self.k_sigma = k_sigma
         self.min_len = min_len
@@ -201,23 +284,37 @@ class StreakDetector:
         self.max_per_frame = max_per_frame
         self.disturbed = 0
         self.model = model
+        self.big_model = big_model
+        self._big = None
         self.channels = int(model.in_shape[1]) if model is not None else 0
         need = max(window + 1, SPREAD_FRAMES if self.channels == 4 else 0)
         self.history: deque[np.ndarray] = deque(maxlen=need if model is not None else window)
         self.previous: list[Streak] = []
         self._weak_prev: list = []
         self._seen: deque[list] = deque(maxlen=10)   # segments faibles des poses précédentes
-        self._bg_prev: np.ndarray | None = None        # fond de la pose précédente
+        self._diff_prev: np.ndarray | None = None      # différence de la pose précédente
+        self._s_prev = 1.0                             # et son bruit
         self._heat: np.ndarray | None = None           # carte de fréquentation
         self.fixed = 0                                 # traînées rejetées par la carte
+        # zone d'exclusion dessinée dans la page Timelapse : grille booléenne
+        # de taille quelconque, étirée sur l'image entière (None = aucune)
+        self.exclude: np.ndarray | None = None
+        self.excluded = 0                              # traînées rejetées par la zone
 
     def _gray(self, img: np.ndarray) -> np.ndarray:
         # mêmes poids 0,299 / 0,587 / 0,114 que l'apprentissage, calculés par
         # OpenCV en entier (arrondi ≤ 0,5 ADU, très en dessous du bruit)
+        s = self.scale
+        h, w = img.shape[:2]
+        lib = _lib()
+        if lib and img.ndim == 3 and img.dtype == np.uint16 and h % s == 0 and w % s == 0:
+            img = np.ascontiguousarray(img)
+            out = np.empty((h // s, w // s), np.float32)
+            _run(lib.streak_gray_run(_ptr(img), w, h, s, _ptr(out)), "gris")
+            return out
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         g = g.astype(np.float32)
-        h, w = g.shape
-        return cv2.resize(g, (w // self.scale, h // self.scale), interpolation=cv2.INTER_AREA)
+        return cv2.resize(g, (w // s, h // s), interpolation=cv2.INTER_AREA)
 
     def add(self, img: np.ndarray) -> list[Streak]:
         """Image suivante (HxW ou HxWx3, BGR, n'importe quelle échelle) ->
@@ -250,11 +347,27 @@ class StreakDetector:
                 for seg in segs:
                     streaks.append(self._describe(seg, diff, mad, img))
         self.history.append(g)
-        streaks = self._not_fixed(streaks, img.shape[:2])
+        streaks = self._not_fixed(self._outside_zone(streaks, img.shape[:2]), img.shape[:2])
         for s in streaks:
             s.kind = classify(s)
         self.previous = streaks
         return streaks
+
+    def _outside_zone(self, streaks: list[Streak], shape: tuple) -> list[Streak]:
+        """Retire les traînées dont au moins la moitié du tracé est dans la
+        zone d'exclusion."""
+        if self.exclude is None or not streaks:
+            return streaks
+        gh, gw = self.exclude.shape
+        kept = []
+        for s in streaks:
+            n = int(max(abs(s.x2 - s.x1), abs(s.y2 - s.y1))) // 4 + 2
+            xs = (np.linspace(s.x1, s.x2, n) * gw / shape[1]).astype(int).clip(0, gw - 1)
+            ys = (np.linspace(s.y1, s.y2, n) * gh / shape[0]).astype(int).clip(0, gh - 1)
+            if self.exclude[ys, xs].mean() < 0.5:
+                kept.append(s)
+        self.excluded += len(streaks) - len(kept)
+        return kept
 
     def _not_fixed(self, streaks: list[Streak], shape: tuple) -> list[Streak]:
         """Retire les traînées qui retombent là où beaucoup d'autres ont été
@@ -276,17 +389,32 @@ class StreakDetector:
         from minicam.allsky.npu import run_tiled
         hist = list(self.history)
         w = self.window
-        bg = background(hist[-w:])
-        # fond de la pose précédente : celui calculé au tour d'avant
-        bgp = self._bg_prev if self._bg_prev is not None else background(hist[-w - 1:-1])
-        self._bg_prev = bg
-        diff = g - bg
-        spread = spread_map(hist[-SPREAD_FRAMES:]) if self.channels == 4 else None
-        x = to_u8(features(diff, hist[-1] - bgp, bg, spread))
-        logit = run_tiled(self.model, x, margin=64, pad_value=NET_ZERO)[0]
-        prob = 1 / (1 + np.exp(-logit))
-        strong = segments(prob, thresh=NET_STRONG[0], min_len=NET_STRONG[1])
-        weak = segments(prob, thresh=NET_WEAK[0], min_len=NET_WEAK[1])
+        lib = _lib() if self.channels == 3 and w == 5 else None
+        if lib:
+            bg, diff = np.empty_like(g), np.empty_like(g)
+            hh, ww = g.shape
+            _run(lib.streak_bg_run(*(_ptr(np.ascontiguousarray(f)) for f in hist[-w:]), _ptr(g),
+                                   ww, hh, _ptr(bg), _ptr(diff)), "fond")
+        else:
+            bg = background(hist[-w:])
+            diff = g - bg
+        s = noise_sigma(diff)
+        # différence de la pose précédente = celle calculée au tour d'avant
+        # (pose précédente moins son fond) ; au premier tour, calculée ici
+        if self._diff_prev is None:
+            self._diff_prev = hist[-1] - background(hist[-w - 1:-1])
+            self._s_prev = noise_sigma(self._diff_prev)
+        if lib:
+            x = np.empty((3,) + g.shape, np.uint8)
+            _run(lib.streak_feat_run(_ptr(diff), _ptr(self._diff_prev), _ptr(bg), g.shape[1], g.shape[0],
+                                     s, self._s_prev, np.median(bg[::4, ::4]), 5 * s, _ptr(x)), "entrées")
+        else:
+            spread = spread_map(hist[-SPREAD_FRAMES:]) if self.channels == 4 else None
+            x = to_u8(features(diff, self._diff_prev, bg, spread))
+        self._diff_prev, self._s_prev = diff, s
+        logit = run_tiled(self._model_for(g.shape), x, margin=64, pad_value=NET_ZERO)[0]
+        strong = segments_logit(logit, thresh=NET_STRONG[0], min_len=NET_STRONG[1])
+        weak = segments_logit(logit, thresh=NET_WEAK[0], min_len=NET_WEAK[1])
         kept = strong + [w for w in weak
                          if not any(collinear(st, w) for st in strong)
                          and any(continues_from(p, w) for p in self._weak_prev)]
@@ -294,7 +422,24 @@ class StreakDetector:
         self._weak_prev = weak
         self._seen.append(weak)
         segs = [tuple(int(round(v)) for v in s[:4]) for s in kept]
-        return segs, diff, noise_sigma(diff)
+        return segs, diff, s
+
+    def _model_for(self, shape: tuple):
+        th, tw = self.model.in_shape[-2:]
+        if (shape[0] <= th and shape[1] <= tw) or not self.big_model:
+            return self.model
+        if self._big is None:
+            from minicam.allsky.npu import NbgModel
+            self._big = NbgModel(str(self.big_model))
+        bh, bw = self._big.in_shape[-2:]
+        return self._big if shape[0] <= bh and shape[1] <= bw else self.model
+
+    def close(self) -> None:
+        """Libère les modèles du NPU."""
+        for m in (self.model, self._big):
+            if m is not None and hasattr(m, "close"):
+                m.close()
+        self._big = None
 
     def _describe(self, seg, diff, mad, img) -> Streak:
         x1, y1, x2, y2 = (int(v) for v in seg)

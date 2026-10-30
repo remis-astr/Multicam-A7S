@@ -231,6 +231,16 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <label for="tl-allsky-streaks" title="Chaque image est comparée à la médiane des précédentes et analysée par StreakNet sur le NPU (Hough sans le modèle) : satellites, météores et avions sont repérés, avec une vignette par traînée. Classement par type encore provisoire.">Détection des traînées</label>
           <input type="checkbox" id="tl-allsky-streaks">
         </div>
+        <div class="field check">
+          <label for="tl-allsky-events" title="Seules les poses autour d'une traînée détectée sont écrites (5 avant, 5 après), plus une pose de fond par minute pour un petit timelapse de la nuit. Économise le disque (une nuit complète en FITS 1080p : ~80 Go). Active la détection des traînées.">Enregistrer seulement les événements</label>
+          <input type="checkbox" id="tl-allsky-events">
+        </div>
+        <div id="tl-events-kinds" class="hidden" style="display:flex;gap:12px;flex-wrap:wrap;"
+             title="Types qui déclenchent l'enregistrement. Classement encore provisoire : des satellites faibles sont souvent classés « avion » ; garder les trois pour ne rien perdre.">
+          <label><input type="checkbox" class="tl-event-kind" value="avion" checked> Avions</label>
+          <label><input type="checkbox" class="tl-event-kind" value="météore" checked> Météores</label>
+          <label><input type="checkbox" class="tl-event-kind" value="satellite" checked> Satellites</label>
+        </div>
         <div class="button-pair">
           <button id="btn-tl-start" class="btn-primary" disabled>Démarrer le timelapse</button>
           <button id="btn-tl-stop" class="btn-danger hidden btn-tl-stop">Arrêter</button>
@@ -353,6 +363,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
 <script src="/static/app.js"></script>
 <script src="/static/gain_badge.js"></script>
 <script src="/static/sensor_zone.js"></script>
+<script src="/static/streak_zone.js"></script>
 <script type="module">
 import { initShell } from '/static/ui_shell.js';
 initShell({ tabsKey: 'camera.tab', defaultTab: 'timelapse', viewport: false });

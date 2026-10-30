@@ -22,6 +22,7 @@ import queue
 import shutil
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import cv2
@@ -36,6 +37,8 @@ ALLSKY_APP = Path(__file__).resolve().parents[3] / "allsky" / "allsky_app.py"
 NPU_MODEL = Path(__file__).resolve().parents[3] / "npu" / "dncnn.nb"
 # modèles appris dans npu/allsky du dépôt A7S (traînées, débruitage temporel RAW)
 STREAK_MODEL = Path(__file__).resolve().parents[3] / "npu" / "streaknet.nb"
+# même réseau, entrée 1088×1920 : poses 4K (demi-résolution) en une passe
+STREAK_MODEL_4K = Path(__file__).resolve().parents[3] / "npu" / "streaknet_1088.nb"
 TDENOISE_MODEL = Path(__file__).resolve().parents[3] / "npu" / "tdenoise.nb"
 STREAK_ACCENT = 1.3     # traînées légèrement accentuées dans la vidéo débruitée
 # vidéo : cadence, qualité (CRF de x264/x265) et codec choisis dans la page Timelapse
@@ -72,6 +75,26 @@ def video_opts(d: dict | None) -> dict:
             "codec": codec if codec in VIDEO_CODECS else "h264",
             "ema": 1.0 if rem > 0 else round(min(max(ema, 0.05), 1.0), 3), "rem": rem}
 SETTINGS = Path("/var/lib/minicam/allsky_settings.json")
+# mode « événements seulement » : seules sont écrites les poses autour d'une
+# détection d'un type choisi (EVENT_CONTEXT avant et après) et une pose de
+# fond toutes les EVENT_BACKGROUND_S secondes (petit timelapse de la nuit)
+EVENT_KINDS = ("avion", "météore", "satellite")
+EVENT_CONTEXT = 5
+EVENT_BACKGROUND_S = 60.0
+# zone d'exclusion des traînées (page Timelapse) : PNG en niveaux de gris,
+# blanc = exclu, EXCLUSION_GRID cases étirées sur l'image entière ; la zone
+# actuelle sert à la capture comme aux rejeux, copiée dans la séance pour mémoire
+EXCLUSION = Path("/var/lib/minicam/streak_exclusion.png")
+EXCLUSION_NAME = "streak_exclusion.png"
+EXCLUSION_GRID = (192, 108)
+
+
+def load_exclusion(path: Path) -> np.ndarray | None:
+    """Grille booléenne de la zone (None : pas de fichier, illisible ou vide)."""
+    m = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) if path.exists() else None
+    if m is None or not (m > 127).any():
+        return None
+    return m > 127
 
 _CV2_BAYER_BGR = {"RGGB": cv2.COLOR_BayerBG2BGR, "BGGR": cv2.COLOR_BayerRG2BGR,
                   "GRBG": cv2.COLOR_BayerGB2BGR, "GBRG": cv2.COLOR_BayerGR2BGR}
@@ -86,7 +109,8 @@ def _streak_detector() -> StreakDetector:
     if npu_model_available(STREAK_MODEL):
         try:
             from minicam.allsky.npu import NbgModel
-            return StreakDetector(model=NbgModel(str(STREAK_MODEL)))
+            return StreakDetector(model=NbgModel(str(STREAK_MODEL)),
+                                  big_model=str(STREAK_MODEL_4K) if STREAK_MODEL_4K.exists() else None)
         except Exception:
             log.exception("[allsky] StreakNet indisponible, détection par Hough")
     return StreakDetector()
@@ -109,24 +133,73 @@ class NightSession:
         self.video = bool(options.get("allsky_video"))
         self.denoise = bool(options.get("allsky_denoise")) and (
             npu_model_available() or npu_model_available(TDENOISE_MODEL))
-        self.streaks = bool(options.get("allsky_streaks"))
+        # le mode « événements » a besoin de la détection
+        self.streaks = bool(options.get("allsky_streaks") or options.get("allsky_events_only"))
         self.video_opts = video_opts(options)
         self.detector = _streak_detector() if self.streaks else None
+        if self.detector is not None:
+            self.detector.exclude = load_exclusion(EXCLUSION)
+            own = session_dir / EXCLUSION_NAME
+            if self.detector.exclude is not None:
+                shutil.copyfile(EXCLUSION, own)
+            else:
+                own.unlink(missing_ok=True)
         self.found: list[dict] = []
         self._lock = threading.Lock()
-        _update_info(session_dir, allsky={"video": self.video, "denoise": self.denoise,
-                                          "streaks": self.streaks}, video_opts=self.video_opts)
+        self.events = bool(options.get("allsky_events_only")) and self.detector is not None
+        kinds = options.get("allsky_event_kinds")
+        self.event_kinds = set(kinds if isinstance(kinds, list) and kinds else EVENT_KINDS)
+        self._before: deque = deque(maxlen=EVENT_CONTEXT)   # (idx, chemin, octets) en attente
+        self._after = 0
+        self._last_bg = -EVENT_BACKGROUND_S
+        self.saved = 0
+        info = {"allsky": {"video": self.video, "denoise": self.denoise, "streaks": self.streaks},
+                "video_opts": self.video_opts}
+        if self.events:
+            info["events_only"] = sorted(self.event_kinds)
+        _update_info(session_dir, **info)
 
-    def on_frame(self, idx: int, raw: np.ndarray | None = None, bgr: np.ndarray | None = None) -> None:
-        """Image enregistrée : RAW uint16 (Bayer) ou BGR 8 bits."""
-        if self.detector is None:
+    def save(self, idx: int, path: Path, data: bytes,
+             raw: np.ndarray | None = None, bgr: np.ndarray | None = None) -> None:
+        """Pose encodée (`data`, à écrire dans `path`) : analysée, puis écrite
+        tout de suite, ou en mode « événements » gardée en attente et écrite
+        seulement si une traînée d'un type choisi arrive dans les EVENT_CONTEXT
+        poses suivantes."""
+        if not self.events:
+            path.write_bytes(data)
+            self.saved += 1
+            self.on_frame(idx, raw=raw, bgr=bgr)
             return
+        kinds = self.on_frame(idx, raw=raw, bgr=bgr)
+        now = time.monotonic()
+        if self.event_kinds.intersection(kinds):
+            for i, p, d in self._before:
+                if i >= idx - EVENT_CONTEXT:
+                    p.write_bytes(d)
+                    self.saved += 1
+            self._before.clear()
+            self._after = EVENT_CONTEXT
+        elif self._after > 0:
+            self._after -= 1
+        elif now - self._last_bg >= EVENT_BACKGROUND_S:
+            self._last_bg = now
+        else:
+            self._before.append((idx, path, data))
+            return
+        path.write_bytes(data)
+        self.saved += 1
+
+    def on_frame(self, idx: int, raw: np.ndarray | None = None, bgr: np.ndarray | None = None) -> list[str]:
+        """Image de la séquence : RAW uint16 (Bayer) ou BGR 8 bits -> types des
+        traînées retenues."""
+        if self.detector is None:
+            return []
         try:
             img = bgr if bgr is not None else cv2.cvtColor(raw, _CV2_BAYER_BGR[self.bayer])
             with self._lock:
                 streaks = self.detector.add(img)
             if not streaks:
-                return
+                return []
             (self.dir / "streaks").mkdir(exist_ok=True)
             for k, s in enumerate(streaks):
                 name = f"{idx:08d}_{k}_{s.kind}.jpg"
@@ -142,8 +215,10 @@ class NightSession:
                                        profile_cv=round(s.profile_cv, 2), gaps=round(s.gaps, 2),
                                        continues=s.continues))
             (self.dir / "streaks.json").write_text(json.dumps(self.found))
+            return [s.kind for s in streaks]
         except Exception:
             log.exception("[allsky] traînées, image %d", idx)
+            return []
 
     def finish(self) -> None:
         counts: dict[str, int] = {}
@@ -151,9 +226,11 @@ class NightSession:
             counts[s["kind"]] = counts.get(s["kind"], 0) + 1
         _update_info(self.dir, streak_counts=counts,
                      disturbed_frames=self.detector.disturbed if self.detector else 0,
-                     fixed_streaks=self.detector.fixed if self.detector else 0)
-        if self.detector is not None and self.detector.model is not None:
-            self.detector.model.close()
+                     fixed_streaks=self.detector.fixed if self.detector else 0,
+                     excluded_streaks=self.detector.excluded if self.detector else 0,
+                     **({"saved_frames": self.saved} if self.events else {}))
+        if self.detector is not None:
+            self.detector.close()
         if self.video:
             queue_video(self.dir, self.bayer, self.denoise, self.video_opts)
 

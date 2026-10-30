@@ -70,6 +70,8 @@ async def list_sessions() -> JSONResponse:
                 "video": info.get("video"),
                 "has_video": (d / "timelapse.mp4").exists(),
                 "streak_counts": info.get("streak_counts"),
+                "fixed_streaks": info.get("fixed_streaks"),
+                "excluded_streaks": info.get("excluded_streaks"),
                 "replay": info.get("replay"),
                 "video_opts": info.get("video_opts"),
                 "denoise_progress": info.get("denoise_progress"),
@@ -185,7 +187,20 @@ async def session_frame_list(sid: str) -> JSONResponse:
         except Exception:
             pass
     files = _session_files(path)
-    return JSONResponse({"count": len(files), "mode": info.get("mode", "unknown")})
+    # taille des poses (coordonnées des traînées), les JPEG servis étant réduits
+    size = None
+    if files:
+        try:
+            if files[0].suffix == ".fits":
+                from astropy.io import fits
+                hd = fits.getheader(files[0])
+                size = [hd["NAXIS1"], hd["NAXIS2"]]
+            else:
+                img = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)
+                size = [img.shape[1], img.shape[0]]
+        except Exception:
+            pass
+    return JSONResponse({"count": len(files), "mode": info.get("mode", "unknown"), "size": size})
 
 
 @router.get("/timelapse/sessions/{sid}/frame/{idx}")
@@ -231,6 +246,16 @@ def _end_datetime(end_str: str) -> datetime:
 
 
 def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any) -> None:
+    ns = getattr(app.state, "tl_night", None)
+
+    def store(path: Path, encoded: bytes, **img) -> None:
+        # séance allsky : traînées analysées, et en mode « événements » pose
+        # écrite seulement autour d'une détection (night.NightSession.save)
+        if ns is not None:
+            ns.save(idx, path, encoded, **img)
+        else:
+            path.write_bytes(encoded)
+
     try:
         jpeg_bytes: bytes | None = None
 
@@ -238,20 +263,16 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             ok, buf = cv2.imencode(".jpg", data, [cv2.IMWRITE_JPEG_QUALITY, 95])
             if ok:
                 jpeg_bytes = buf.tobytes()
-                (session_dir / f"{idx:08d}.jpg").write_bytes(jpeg_bytes)
-            if getattr(app.state, "tl_night", None) is not None:
-                app.state.tl_night.on_frame(idx, bgr=data)
+                store(session_dir / f"{idx:08d}.jpg", jpeg_bytes, bgr=data)
 
         elif mode == "isp_png":
             img = data
             ok, buf = cv2.imencode(".png", img)
             if ok:
-                (session_dir / f"{idx:08d}.png").write_bytes(buf.tobytes())
+                store(session_dir / f"{idx:08d}.png", buf.tobytes(), bgr=img)
             ok_j, j_buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
             if ok_j:
                 jpeg_bytes = j_buf.tobytes()
-            if getattr(app.state, "tl_night", None) is not None:
-                app.state.tl_night.on_frame(idx, bgr=img)
 
         elif mode == "raw_fits":
             # data = (raw_array, metadata) — packed Bayer RAW, no ISP processing
@@ -262,9 +283,7 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             bayer_pattern = camera.bayer_pattern
             fits_bytes = _write_fits(unpacked, meta, instrument=camera.sensor, bayer_pattern=bayer_pattern,
                                      black_level=fits_black_level(meta, bits, camera.profile), bit_depth=bits)
-            (session_dir / f"{idx:08d}.fits").write_bytes(fits_bytes)
-            if getattr(app.state, "tl_night", None) is not None:
-                app.state.tl_night.on_frame(idx, raw=unpacked)
+            store(session_dir / f"{idx:08d}.fits", fits_bytes, raw=unpacked)
             scaled = np.clip(unpacked >> (bits - 8), 0, 255).astype(np.uint8)
             h, w = scaled.shape
             preview = cv2.resize(scaled, (800, int(h * 800 / w))) if w > 800 else scaled
@@ -332,7 +351,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
 
     # Allsky : traînées pendant la séquence, vidéo MP4 à la fin (options de la page)
     app.state.tl_night = None
-    if any(params.get(k) for k in ("allsky_video", "allsky_streaks")):
+    if any(params.get(k) for k in ("allsky_video", "allsky_streaks", "allsky_events_only")):
         app.state.tl_night = night.NightSession(session_dir, camera.bayer_pattern, params)
 
     app.state.tl_running = True
@@ -581,6 +600,35 @@ async def session_streak_crop(sid: str, name: str) -> Response:
         return Response(status_code=404)
     return Response(content=f.read_bytes(), media_type="image/jpeg",
                     headers={"Cache-Control": "max-age=3600"})
+
+
+@router.get("/allsky/exclusion.png")
+async def allsky_exclusion_get() -> Response:
+    if not night.EXCLUSION.exists():
+        return Response(status_code=404)
+    return Response(content=night.EXCLUSION.read_bytes(), media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
+@router.put("/allsky/exclusion")
+async def allsky_exclusion_put(request: Request) -> JSONResponse:
+    """Corps : PNG (blanc = exclu), ramené à EXCLUSION_GRID ; vide = zone retirée."""
+    m = cv2.imdecode(np.frombuffer(await request.body(), np.uint8), cv2.IMREAD_GRAYSCALE)
+    if m is None:
+        return JSONResponse({"error": "PNG illisible"}, status_code=400)
+    m = cv2.resize(m, night.EXCLUSION_GRID, interpolation=cv2.INTER_NEAREST) > 127
+    if not m.any():
+        night.EXCLUSION.unlink(missing_ok=True)
+        return JSONResponse({"coverage": 0.0})
+    night.EXCLUSION.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(night.EXCLUSION), m.astype(np.uint8) * 255)
+    return JSONResponse({"coverage": round(float(m.mean()), 4)})
+
+
+@router.delete("/allsky/exclusion")
+async def allsky_exclusion_delete() -> JSONResponse:
+    night.EXCLUSION.unlink(missing_ok=True)
+    return JSONResponse({"coverage": 0.0})
 
 
 @router.get("/allsky/capabilities")

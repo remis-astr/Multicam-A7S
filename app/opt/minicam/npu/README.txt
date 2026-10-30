@@ -2,6 +2,8 @@ Modèles NBG pour le NPU de l’A733, produits par la chaîne npu/ du dépôt A7
 utilisés par minicam/allsky/night.py et minicam/api/routes_npu.py :
 - streaknet.nb : détecteur de traînées StreakNet v1 (U-Net, entrée 3×544×960 uint8, (u − 64) × 0,125 σ ;
   32 ms par pose 1080p, tuiles au-delà). Remplace Hough pendant la séquence timelapse.
+- streaknet_1088.nb : le même StreakNet v1, entrée 3×1088×1920 (quantification de streaknet.nb reprise
+  telle quelle) : poses 4K en une passe, 120 ms au lieu de 288 ms en 9 tuiles.
 - tdenoise.nb : débruiteur temporel RAW v1 (5 poses, 4 plans Bayer, entrée 20×544×960 uint8 ; 63 ms),
   appliqué aux séquences FITS avant le montage vidéo.
 - dncnn.nb : débruiteur DnCNN 8x32 v1 (corps seul, tuiles 512, uint8), image rendue ; reste utilisé pour

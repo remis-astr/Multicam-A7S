@@ -74,6 +74,8 @@ carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique 
 | Direct avant lancement (Live Stack, Lucky Stack) | Oui, avec l'étirement et les couleurs de la page ; pose et gain visibles |
 | Timelapse allsky : vidéo MP4 en fin de séquence, débruitage NPU, traînées | Oui (moteur AllskyStudio sur la carte) ; StreakNet et débruiteur temporel sur le NPU (21/10) ; classement satellite / avion / météore encore par règles |
 | Rejouer une session enregistrée (traînées + vidéo), réglages vidéo (cadence, qualité, codec, traînée EMA ou rémanence) | Oui (galerie et page Timelapse) |
+| Objets fixes (arbre, toit) : carte de fréquentation automatique et zone d'exclusion dessinée | Oui (30/10) ; nuit près d'un arbre : −95 % de fausses traînées sans la zone, vraies traînées gardées |
+| Enregistrer seulement les événements (poses autour d'une traînée, choix avions / météores / satellites) | Oui (30/10) ; ±5 poses et une pose de fond par minute ; essai de nuit à faire |
 | Présélection Lucky Stack sur la carte | Oui, toutes les images analysées (60 / 112 / 125 i/s) |
 | Enregistrement SER sur la carte (8 ou 16 bits, ROI) | Oui, tampon RAM vidé vers la SD (~72 Mo/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |
@@ -249,6 +251,19 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
     hystérésis temporelle (traînée faible gardée si elle prolonge celle de la
     pose précédente) et au rejet des objets fixes (fils, poteaux). Hough reste
     le secours sans modèle. Vignettes et `streaks.json` par session.
+    Calculs par pixel autour du réseau en **Halide** (`native/streakprep_gen.cpp`,
+    identiques au bit près au code numpy de secours) et, pour la 4K, StreakNet
+    en une passe 1088×1920 (`npu/streaknet_1088.nb`, même quantification) :
+    64 ms par pose 1080p, 210 ms par pose 4K (665 ms avant).
+  - **Objets fixes** : une carte de fréquentation qui s'efface lentement (demi-vie
+    ≈ 350 poses) écarte les traînées qui retombent là où beaucoup d'autres ont
+    été vues (arbre au vent, toit) ; la page Timelapse permet aussi de peindre
+    une **zone d'exclusion** sur l'aperçu ou sur une pose d'une séance (avec
+    ses traînées affichées), utilisée par les séquences suivantes et les rejeux.
+  - **Événements seulement** (option de la page Timelapse) : seules les poses
+    autour d'une traînée des types choisis sont écrites (5 avant, 5 après),
+    plus une pose de fond par minute ; une nuit complète en FITS 1080p fait
+    sinon ≈ 80 Go (4K : > 300 Go).
   - **Montage** en fin de séquence : pour les FITS, **débruitage temporel**
     (`tdenoise.py`, `npu/tdenoise.nb`, 5 poses, appris sans image propre par
     Neighbor2Neighbor ; bruit du fond ÷ 5 ; 63 ms de NPU, 0,28 s par pose
@@ -278,7 +293,7 @@ app/                         application (installée dans /opt/minicam)
     camera/request.py        équivalents de request/MappedArray de Picamera2
     camera/sensors.py        profils capteurs et modes
     api/                     routes HTTP et WebSocket (reprises de Multicam, adaptées)
-  opt/minicam/native/        rendu de l'aperçu en Halide (develop_gen.cpp, build.sh)
+  opt/minicam/native/        Halide : rendu de l'aperçu (develop_gen.cpp), calculs du détecteur de traînées (streakprep_gen.cpp), build.sh
   opt/minicam/web/           interface web de Multicam (adaptée : page Système, balance des blancs)
   opt/minicam/allsky/        moteur AllskyStudio (copie de allsky_app.py)
   opt/minicam/npu/           modèles pour le NPU (StreakNet, débruiteurs, retrait des étoiles) et gradnet.onnx (CPU)

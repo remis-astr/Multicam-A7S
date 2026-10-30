@@ -695,8 +695,20 @@ elTlAutoGain.addEventListener('change', () => {
 let tlPreviewTimer = null;
 
 // Options allsky : cochées comme la dernière fois ; débruitage grisé sans NPU/modèle
-for (const id of ['tl-allsky-video', 'tl-allsky-denoise', 'tl-allsky-streaks']) {
+for (const id of ['tl-allsky-video', 'tl-allsky-denoise', 'tl-allsky-streaks', 'tl-allsky-events']) {
   try { document.getElementById(id).checked = localStorage.getItem(id) === '1'; } catch {}
+}
+// « Événements seulement » : détection des traînées forcée, choix des types affiché
+{
+  const ev = document.getElementById('tl-allsky-events');
+  const st = document.getElementById('tl-allsky-streaks');
+  const sync = () => {
+    document.getElementById('tl-events-kinds').classList.toggle('hidden', !ev.checked);
+    if (ev.checked) st.checked = true;
+  };
+  ev.addEventListener('change', sync);
+  st.addEventListener('change', () => { if (!st.checked) { ev.checked = false; sync(); } });
+  sync();
 }
 fetch('/allsky/capabilities').then(r => r.json()).then(c => {
   const el = document.getElementById('tl-allsky-denoise');
@@ -742,7 +754,11 @@ function _allskyLine(s) {
   else if (s.video === 'error') parts.push('Vidéo : erreur');
   const c = s.streak_counts || {};
   const n = Object.values(c).reduce((a, b) => a + b, 0);
-  if (n) parts.push(`<button class="tl-streaks-btn" data-sid="${s.session_id}">Traînées : ` +
+  const rejected = [s.fixed_streaks ? `${s.fixed_streaks} au même endroit (objet fixe)` : '',
+                    s.excluded_streaks ? `${s.excluded_streaks} dans la zone d'exclusion` : '']
+    .filter(Boolean).join(', ');
+  if (n) parts.push(`<button class="tl-streaks-btn" data-sid="${s.session_id}"` +
+    (rejected ? ` title="Non retenues : ${rejected}"` : '') + `>Traînées : ` +
     Object.entries(c).map(([k, v]) => `${_KIND_ICON[k] || ''}${v}`).join(' ') + '</button>');
   const replaying = s.replay && s.replay !== 'done' && s.replay !== 'error';
   if (replaying) parts.push(`Rejeu : traînées ${s.replay}…`);
@@ -779,10 +795,18 @@ elBtnTlStart.addEventListener('click', () => {
   if (intervalS > 0) msg.interval_s = intervalS;
   for (const [id, key] of [['tl-allsky-video', 'allsky_video'],
                            ['tl-allsky-denoise', 'allsky_denoise'],
-                           ['tl-allsky-streaks', 'allsky_streaks']]) {
+                           ['tl-allsky-streaks', 'allsky_streaks'],
+                           ['tl-allsky-events', 'allsky_events_only']]) {
     const el = document.getElementById(id);
     if (el.checked && !el.disabled) msg[key] = true;
     try { localStorage.setItem(id, el.checked ? '1' : '0'); } catch {}
+  }
+  if (msg.allsky_events_only) {
+    msg.allsky_event_kinds = [...document.querySelectorAll('.tl-event-kind:checked')].map(e => e.value);
+    if (!msg.allsky_event_kinds.length) {
+      elTlStatus.textContent = 'Choisir au moins un type d\'événement';
+      return;
+    }
   }
   if (elTlAutoGain.checked) {
     msg.auto_gain        = true;
