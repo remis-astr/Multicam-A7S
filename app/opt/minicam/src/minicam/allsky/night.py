@@ -150,7 +150,8 @@ class NightSession:
         for s in self.found:
             counts[s["kind"]] = counts.get(s["kind"], 0) + 1
         _update_info(self.dir, streak_counts=counts,
-                     disturbed_frames=self.detector.disturbed if self.detector else 0)
+                     disturbed_frames=self.detector.disturbed if self.detector else 0,
+                     fixed_streaks=self.detector.fixed if self.detector else 0)
         if self.detector is not None and self.detector.model is not None:
             self.detector.model.close()
         if self.video:

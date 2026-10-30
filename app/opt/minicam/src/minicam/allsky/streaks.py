@@ -29,7 +29,11 @@ segments par composantes connexes. Hystérésis temporelle : un segment fort
 (satellite faible qui traverse le champ) en s'étant déplacé. Tout segment
 qui retombe au même endroit qu'un segment des 10 poses précédentes est un
 objet fixe qui bouge sur place (fil, poteau, feuillage, bord lumineux) et
-n'est pas retenu. Mesuré le 21/10 sur les poses
+n'est pas retenu. Au-delà de ces 10 poses, une carte de fréquentation qui
+s'efface lentement (demi-vie ≈ 350 poses) rejette les traînées qui tombent
+là où beaucoup d'autres ont été vues (nuit du 29/10 près d'un arbre : 95 %
+des 13 000 fausses traînées de l'arbre retirées, les 11 vraies gardées).
+Mesuré le 21/10 sur les poses
 IMX327 du Pi Zero : 0,03–0,04 fausse détection par pose pour les segments
 forts. Hough reste le secours sans modèle.
 """
@@ -48,6 +52,11 @@ NET_ZERO, NET_STEP = 64, 0.125
 SPREAD_FRAMES = 10
 NET_STRONG = (0.95, 30)       # (seuil de probabilité, longueur min. en px demi-rés.)
 NET_WEAK = (0.5, 12)
+# Carte de fréquentation (pleine résolution, cases de HEAT_CELL px) : chaque
+# traînée détectée y ajoute 1 sur les cases qu'elle traverse, la carte
+# s'efface de HEAT_DECAY par pose (demi-vie ≈ 350 poses) ; une traînée dont
+# au moins la moitié du tracé passe sur des cases ≥ HEAT_BUSY est rejetée.
+HEAT_CELL, HEAT_DECAY, HEAT_BUSY = 32, 0.998, 1.0
 
 
 def median5(a, b, c, d, e) -> np.ndarray:
@@ -199,6 +208,8 @@ class StreakDetector:
         self._weak_prev: list = []
         self._seen: deque[list] = deque(maxlen=10)   # segments faibles des poses précédentes
         self._bg_prev: np.ndarray | None = None        # fond de la pose précédente
+        self._heat: np.ndarray | None = None           # carte de fréquentation
+        self.fixed = 0                                 # traînées rejetées par la carte
 
     def _gray(self, img: np.ndarray) -> np.ndarray:
         # mêmes poids 0,299 / 0,587 / 0,114 que l'apprentissage, calculés par
@@ -239,10 +250,27 @@ class StreakDetector:
                 for seg in segs:
                     streaks.append(self._describe(seg, diff, mad, img))
         self.history.append(g)
+        streaks = self._not_fixed(streaks, img.shape[:2])
         for s in streaks:
             s.kind = classify(s)
         self.previous = streaks
         return streaks
+
+    def _not_fixed(self, streaks: list[Streak], shape: tuple) -> list[Streak]:
+        """Retire les traînées qui retombent là où beaucoup d'autres ont été
+        vues récemment (arbre, toit, antenne : objet fixe qui bouge sur place,
+        au-delà des 10 poses de `_seen`) ; toutes les détections, retenues ou
+        non, alimentent la carte."""
+        if self._heat is None:
+            self._heat = np.zeros((shape[0] // HEAT_CELL + 1, shape[1] // HEAT_CELL + 1), np.float32)
+        self._heat *= HEAT_DECAY
+        cells = [_heat_cells(s, self._heat.shape) for s in streaks]
+        kept = [s for s, c in zip(streaks, cells)
+                if np.mean(self._heat[c] >= HEAT_BUSY) < 0.5]
+        self.fixed += len(streaks) - len(kept)
+        for c in cells:
+            self._heat[c] += 1
+        return kept
 
     def _net(self, g: np.ndarray):
         from minicam.allsky.npu import run_tiled
@@ -322,6 +350,14 @@ def _merge(segs: np.ndarray) -> list:
         else:
             out.append([x1, y1, x2, y2])
     return out
+
+
+def _heat_cells(s: Streak, shape: tuple) -> tuple:
+    """Cases de la carte de fréquentation traversées par la traînée (indices numpy)."""
+    n = int(max(abs(s.x2 - s.x1), abs(s.y2 - s.y1)) // (HEAT_CELL // 2)) + 2
+    cells = {(min(int(y // HEAT_CELL), shape[0] - 1), min(int(x // HEAT_CELL), shape[1] - 1))
+             for x, y in zip(np.linspace(s.x1, s.x2, n), np.linspace(s.y1, s.y2, n))}
+    return tuple(np.array(sorted(cells)).T)
 
 
 def _crop(img: np.ndarray, s: Streak, size: int) -> np.ndarray:
