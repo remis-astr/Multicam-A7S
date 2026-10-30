@@ -57,26 +57,45 @@ def unpack(p: np.ndarray, black: float) -> np.ndarray:
     return r + black
 
 
-def streak_masks(streaks_json: Path, shape: tuple) -> dict:
-    """{indice de pose: (masque large, masque du trait)} en float32 (plans).
-    Large : zone remplacée dans les poses voisines (anti-fantôme). Trait :
-    largeur de la PSF, prolongé de 4 px à chaque bout, plateau uniforme."""
-    wide: dict = {}
-    core: dict = {}
-    if not streaks_json.exists():
-        return {}
-    for s in json.loads(streaks_json.read_text()):
-        k = int(s["frame"])
-        x1, y1, x2, y2 = (s[c] / 2 for c in ("x1", "y1", "x2", "y2"))
-        cv2.line(wide.setdefault(k, np.zeros(shape, np.uint8)),
-                 (round(x1), round(y1)), (round(x2), round(y2)), 1, 5)
-        L = max(math.hypot(x2 - x1, y2 - y1), 1e-6)
-        ux, uy = (x2 - x1) / L * 4, (y2 - y1) / L * 4
-        cv2.line(core.setdefault(k, np.zeros(shape, np.uint8)),
-                 (round(x1 - ux), round(y1 - uy)), (round(x2 + ux), round(y2 + uy)), 1, 3)
-    return {k: (cv2.GaussianBlur(cv2.dilate(m, np.ones((3, 3), np.uint8)).astype(np.float32), (0, 0), 1.5),
-                cv2.GaussianBlur(core[k].astype(np.float32), (0, 0), 0.7))
-            for k, m in wide.items()}
+class StreakMasks:
+    """{indice de pose: (masque large, masque du trait)} en float32 (plans),
+    dessinés à la demande : seuls les segments sont gardés pour toute la
+    séquence (4 Mo de masques par pose à traînée : 28 Go pour une nuit de
+    6 800 poses à fausses traînées, service tué). Large : zone remplacée dans
+    les poses voisines (anti-fantôme). Trait : largeur de la PSF, prolongé de
+    4 px à chaque bout, plateau uniforme."""
+
+    def __init__(self, streaks_json: Path, shape: tuple) -> None:
+        self.shape = shape
+        self.segs: dict[int, list] = {}
+        if streaks_json.exists():
+            for s in json.loads(streaks_json.read_text()):
+                self.segs.setdefault(int(s["frame"]), []).append(
+                    tuple(s[c] / 2 for c in ("x1", "y1", "x2", "y2")))
+        self._cache: dict[int, tuple] = {}
+
+    def __len__(self) -> int:
+        return len(self.segs)
+
+    def get(self, k: int, default=None):
+        if k not in self.segs:
+            return default
+        if k not in self._cache:
+            if len(self._cache) > 2 * FRAMES:
+                self._cache.pop(min(self._cache))
+            self._cache[k] = self._draw(self.segs[k])
+        return self._cache[k]
+
+    def _draw(self, segs: list) -> tuple:
+        wide = np.zeros(self.shape, np.uint8)
+        core = np.zeros(self.shape, np.uint8)
+        for x1, y1, x2, y2 in segs:
+            cv2.line(wide, (round(x1), round(y1)), (round(x2), round(y2)), 1, 5)
+            L = max(math.hypot(x2 - x1, y2 - y1), 1e-6)
+            ux, uy = (x2 - x1) / L * 4, (y2 - y1) / L * 4
+            cv2.line(core, (round(x1 - ux), round(y1 - uy)), (round(x2 + ux), round(y2 + uy)), 1, 3)
+        return (cv2.GaussianBlur(cv2.dilate(wide, np.ones((3, 3), np.uint8)).astype(np.float32), (0, 0), 1.5),
+                cv2.GaussianBlur(core.astype(np.float32), (0, 0), 0.7))
 
 
 class Remanence:
@@ -120,7 +139,7 @@ class SequenceDenoiser:
         self.sigma = float(np.median(np.abs(d - np.median(d))) * 1.4826 / math.sqrt(2)) or 1.0
         self.idx = [int(f.stem) if f.stem.isdigit() else k for k, f in enumerate(files)]
         shape = self._planes(0).shape[1:]
-        self.masks = streak_masks(streaks_json, shape) if streaks_json else {}
+        self.masks = StreakMasks(streaks_json, shape) if streaks_json else {}
         self._cache: dict[int, np.ndarray] = {}
 
     def _planes(self, k: int) -> np.ndarray:
