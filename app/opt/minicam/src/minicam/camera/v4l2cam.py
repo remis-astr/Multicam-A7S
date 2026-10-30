@@ -151,7 +151,10 @@ class V4L2Camera:
         self._streaming = False
 
     # --- ouverture / fermeture -------------------------------------------
-    def start(self) -> None:
+    def start(self, ctrls: dict[int, int] | None = None) -> None:
+        """ctrls : contrôles du capteur écrits juste avant STREAMON (capteur
+        sous tension depuis S_INPUT) : le driver les programme au démarrage,
+        la première image est prise avec eux."""
         self.fd = os.open(self.device, os.O_RDWR | os.O_NONBLOCK)
         try:
             if self.subdev:
@@ -220,6 +223,8 @@ class V4L2Camera:
                                                 offset=offset))
                 self._qbuf(i)
 
+            for cid, value in (ctrls or {}).items():
+                self.set_ctrl(cid, value)
             _ioctl(self.fd, VIDIOC_STREAMON,
                    ctypes.c_int(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE))
             self._streaming = True

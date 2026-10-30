@@ -36,6 +36,14 @@ _LINE_US = 4400 / 148.5
 # suivante (REGHOLD), l'image en cours de lecture garde les anciens.
 _SETTLE_FRAMES = 2
 
+# Changement de pose ou de gain pendant une pose longue : redémarrer le flux
+# (STREAMOFF coupe la pose en cours sur l'A7S) coûte ≈ _RESTART_S + 3 poses
+# nouvelles (la 1re image d'un flux arrive après 2 poses et sa pose est
+# incomplète : écartée), écrire à chaud coûte le reste de la pose en cours +
+# 2 poses nouvelles. On redémarre si ce reste dépasse _RESTART_S + une pose
+# nouvelle. IMX678, 30/10 : de 10 s à 100 ms, 8,2 s -> 1,75 s.
+_RESTART_S = 1.5
+
 # Rendu demi-résolution de l'aperçu en Halide (native/, compilé sur la carte
 # par native/build.sh) : ~10x plus rapide que la version numpy, qui reste le
 # repli si la bibliothèque manque.
@@ -123,6 +131,10 @@ class CameraController:
         self._waiters = 0
         # Réglages effectivement sur le capteur à partir de l'image _settle_seq
         self._settle_seq = 0
+        # Numéros d'image croissants d'un flux à l'autre (redémarrage du flux
+        # pendant une pose longue : les attentes en cours restent valables)
+        self._seq_base = 0
+        self._restarting = False
         self._sensor_exp_us = self.exposure_us
         self._sensor_gain = self.gain
         self._prev_exp_us = self.exposure_us
@@ -217,39 +229,72 @@ class CameraController:
     # --- ouverture / fermeture -----------------------------------------------
     def open(self) -> None:
         with self._lock:
-            self._orientation = self._read_orientation()
-            mode = self.current_mode
-            cam = V4L2Camera(mode.size[0], mode.size[1], bayer=mode.bayer,
-                             sensor_prefix=self.sensor + "_mipi",
-                             bits=bits_from_format(mode.format))
-            zone = self.profile.zone
-            if zone and cam.subdev:
-                # taille de la fenêtre libre avant le S_FMT ; position prise
-                # au démarrage du flux
-                if mode.name == "zone":
-                    for cid, v in zip(zone.ctrl_roi, mode.size):
-                        if cid is not None:
-                            set_subdev_ctrl(cam.subdev, cid, v)
-                self.crop_offset = self._clamp_crop(mode, *self.crop_offset)
-                for cid, v in zip(zone.ctrl_crop, self.crop_offset):
+            self._open_locked()
+
+    def _open_locked(self) -> None:
+        self._orientation = self._read_orientation()
+        mode = self.current_mode
+        cam = V4L2Camera(mode.size[0], mode.size[1], bayer=mode.bayer,
+                         sensor_prefix=self.sensor + "_mipi",
+                         bits=bits_from_format(mode.format))
+        zone = self.profile.zone
+        if zone and cam.subdev:
+            # taille de la fenêtre libre avant le S_FMT ; position prise
+            # au démarrage du flux
+            if mode.name == "zone":
+                for cid, v in zip(zone.ctrl_roi, mode.size):
                     if cid is not None:
                         set_subdev_ctrl(cam.subdev, cid, v)
-            if self.profile.clear_hdr and cam.subdev:
-                set_subdev_ctrl(cam.subdev, WDR_CTRL, int(self.hdr))
-            self._hdr_lut = (hdr_linear_lut(self.profile.black_level / 16, self.profile.black_level)
-                             if self.hdr else None)
-            cam.start()
-            self._cam = cam
+            self.crop_offset = self._clamp_crop(mode, *self.crop_offset)
+            for cid, v in zip(zone.ctrl_crop, self.crop_offset):
+                if cid is not None:
+                    set_subdev_ctrl(cam.subdev, cid, v)
+        if self.profile.clear_hdr and cam.subdev:
+            set_subdev_ctrl(cam.subdev, WDR_CTRL, int(self.hdr))
+        self._hdr_lut = (hdr_linear_lut(self.profile.black_level / 16, self.profile.black_level)
+                         if self.hdr else None)
+        # pose et gain dans le driver avant le flux : la première image est
+        # déjà prise avec eux
+        lines_q4, gain_q4 = self._ctrl_values(self.exposure_us, self.gain)
+        cam.start({V4L2_CID_EXPOSURE: lines_q4, V4L2_CID_GAIN: gain_q4})
+        self._cam = cam
+        try:
+            self._write_controls(self.exposure_us, self.gain)
+        except Exception:
+            cam.stop()
+            self._cam = None
+            raise
+        self._running = True
+        self._thread = threading.Thread(target=self._capture_loop, name="v4l2-capture", daemon=True)
+        self._thread.start()
+        log.info("Camera opened mode=%s gain=%.1f exposure_us=%d", self.raw_mode, self.gain, self.exposure_us)
+
+    def _restart_locked(self, exposure_us: int, gain: float) -> None:
+        """Coupe la pose en cours (arrêt du flux) et repart avec ces
+        réglages ; les captures en attente prennent la première image du
+        nouveau flux, déjà au nouveau réglage (voir _open_locked)."""
+        t0 = time.monotonic()
+        with self._cond:
+            self._restarting = True
+            self._seq_base = (self._frame.sequence + 1) if self._frame else self._seq_base
+        try:
+            self._stop_locked()
+            self.exposure_us, keep_exp = exposure_us, self.exposure_us
+            self.gain, keep_gain = gain, self.gain
             try:
-                self._write_controls(self.exposure_us, self.gain)
-            except Exception:
-                cam.stop()
-                self._cam = None
-                raise
-            self._running = True
-            self._thread = threading.Thread(target=self._capture_loop, name="v4l2-capture", daemon=True)
-            self._thread.start()
-            log.info("Camera opened mode=%s gain=%.1f exposure_us=%d", self.raw_mode, self.gain, self.exposure_us)
+                self._open_locked()
+            finally:
+                self.exposure_us, self.gain = keep_exp, keep_gain
+            with self._cond:
+                self._prev_exp_us, self._prev_gain = exposure_us, gain
+                self._sensor_exp_us, self._sensor_gain = exposure_us, gain
+                self._settle_seq = self._seq_base + 1   # 1re image du flux : pose incomplète
+        finally:
+            with self._cond:
+                self._restarting = False
+                self._cond.notify_all()
+        log.info("Pose longue interrompue : flux redémarré en %.2f s (pose %d µs, gain %.2f)",
+                 time.monotonic() - t0, exposure_us, gain)
 
     def close(self) -> None:
         with self._lock:
@@ -271,6 +316,7 @@ class CameraController:
 
     def _capture_loop(self) -> None:
         cam = self._cam
+        base = self._seq_base
         while self._running and cam is self._cam:
             try:
                 frame = cam.read(0.5, copy=self._waiters > 0 or bool(self._frame_callbacks))
@@ -280,6 +326,7 @@ class CameraController:
                 continue
             if frame is None:
                 continue
+            frame.sequence += base
             lut = self._hdr_lut
             if lut is not None and frame.array is not None:
                 frame.array = lut[frame.array]
@@ -316,14 +363,30 @@ class CameraController:
             self._frame_callbacks.remove(fn)
 
     # --- réglages du capteur ------------------------------------------------
+    def _ctrl_values(self, exposure_us: int, gain: float) -> tuple[int, int]:
+        lines_q4 = max(16 * HDR_EXP_MIN_LINES if self.hdr else 16, int(exposure_us * 16 / _LINE_US))
+        return lines_q4, max(16, int(round(gain * 16)))
+
     def _write_controls(self, exposure_us: int, gain: float) -> None:
         """Pose et gain sur le subdev du capteur ; les captures suivantes
-        attendent que l'image les reflète (_settle_seq)."""
+        attendent que l'image les reflète (_settle_seq). Pendant une pose de
+        plus de _RESTART_MIN_US, le flux est redémarré avec les nouveaux
+        réglages plutôt que d'attendre la fin de la pose en cours."""
         cam = self._cam
         if cam is None:
             return
-        lines_q4 = max(16 * HDR_EXP_MIN_LINES if self.hdr else 16, int(exposure_us * 16 / _LINE_US))
-        gain_q4 = max(16, int(round(gain * 16)))
+        with self._cond:
+            frame = self._frame
+            same = (exposure_us, gain) == (self._sensor_exp_us, self._sensor_gain)
+            # pose en cours : celle de l'image qui suit la dernière reçue
+            nxt = self._sensor_exp_us if frame is None or frame.sequence + 1 >= self._settle_seq \
+                else self._prev_exp_us
+        if not same and frame is not None and self._thread is not None:
+            remaining = frame.timestamp + nxt / 1e6 - time.monotonic()
+            if remaining > _RESTART_S + exposure_us / 1e6:
+                self._restart_locked(exposure_us, gain)
+                return
+        lines_q4, gain_q4 = self._ctrl_values(exposure_us, gain)
         cam.set_ctrl(V4L2_CID_EXPOSURE, lines_q4)
         cam.set_ctrl(V4L2_CID_GAIN, gain_q4)
         with self._cond:
@@ -620,9 +683,12 @@ class CameraController:
             timeout = 3.0 + (_SETTLE_FRAMES + 2) * max(self._sensor_exp_us, self._prev_exp_us) / 1e6
             self._waiters += 1
             try:
+                # pendant un redémarrage du flux (_restart_locked), on attend
+                # la première image du nouveau flux au lieu d'échouer
                 ok = self._cond.wait_for(
-                    lambda: self._cam is None or (self._frame is not None and self._frame.array is not None
-                                                  and self._frame.sequence >= target),
+                    lambda: (self._cam is None and not self._restarting)
+                    or (self._frame is not None and self._frame.array is not None
+                        and self._frame.sequence >= max(target, self._settle_seq)),
                     timeout)
             finally:
                 self._waiters -= 1
