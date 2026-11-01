@@ -10,6 +10,10 @@ Environment=PYTHONPATH=/opt/minicam/src
 ExecStart=/usr/bin/python3 -m minicam
 Restart=on-failure
 RestartSec=5
+# 4 GB A7S, no swap: past this the kernel kills the service (and its
+# ffmpeg) cleanly instead of the whole board stalling (zram, 01/11)
+MemoryMax=3300M
+MemorySwapMax=0
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=minicam-api

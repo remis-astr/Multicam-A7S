@@ -36,6 +36,7 @@ import cv2
 import numpy as np
 from astropy.io import fits
 
+from minicam.allsky import rowfix
 from minicam.allsky.npu import run_tiled
 
 log = logging.getLogger("minicam.allsky")
@@ -125,13 +126,15 @@ class Remanence:
 
 class SequenceDenoiser:
     def __init__(self, model, files: list[Path], streaks_json: Path | None = None,
-                 accent: float = 1.0) -> None:
+                 accent: float = 1.0, rowfix: bool = False) -> None:
         """model : NbgModel (entrée uint8 1×20×H×W, sortie 1×4×H×W), ou tout
-        objet avec run() et in_shape ; None = pas de débruitage (rémanence
-        seule) ; files : FITS de la séquence, dans l'ordre."""
+        objet avec run() et in_shape ; None = pas de débruitage (rémanence ou
+        correction des bandes seules) ; files : FITS de la séquence, dans
+        l'ordre ; rowfix : bandes de lignes retirées à la lecture (IMX678)."""
         self.model = model
         self.files = files
         self.accent = accent
+        self.rowfix = rowfix
         hd = fits.getheader(files[0])
         self.black = float(hd.get("BLKLEVEL", 0))
         mid = len(files) // 2
@@ -143,7 +146,10 @@ class SequenceDenoiser:
         self._cache: dict[int, np.ndarray] = {}
 
     def _planes(self, k: int) -> np.ndarray:
-        return pack(fits.getdata(self.files[k]), self.black)
+        raw = fits.getdata(self.files[k])
+        if self.rowfix:
+            raw = rowfix.correct(raw)
+        return pack(raw, self.black)
 
     def _norm(self, k: int) -> np.ndarray:
         if k not in self._cache:

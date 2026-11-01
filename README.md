@@ -92,7 +92,7 @@ carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique 
 | IMX327 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×3 (HCG ×2,535 mesuré sur le module Innomaker, sans saut de luminosité), environ 26 % de bruit de lecture en moins à gain égal, gain jusqu'à ×162, pastille LCG/HCG à côté du gain |
 | IMX585 : gain LCG/HCG | Bascule automatique dans le driver à partir de ×19 (HCG ×5,85, sans saut de luminosité mesuré), gain jusqu'à ×374, pastille LCG/HCG à côté du gain |
 | IMX585 : ClearHDR | Case à côté du gain : fusion HG/LG sur le capteur, RAW12 compressé puis linéarisé en 16 bits par Multicam (FITS, SER), cadence moitié (binné 30 i/s), gain ≤ ×15,85. Le RAW16 linéaire du Pi est impossible : le TDM de l'A733 n'accepte que 8/10/12 bits |
-| IMX678 (module Soho Enterprise SE678MBD-C) | Oui, **en 4 voies** (`/etc/modprobe.d/imx678-mipi.conf`) : 3840×2160 30 i/s, 1916×1080 115 i/s, 1280×720 167 i/s, 640×480 237 i/s, binné 30 i/s (2 voies : 15 / 58 / 125 / 237 / 15) ; Bayer RGGB dans les 4 orientations ; bascule LCG/HCG automatique dès ×8 (HCG ×2,48), gain jusqu'à ×159. Module alimenté en 5 V à part (allumé avant ou avec la carte, jamais à chaud). **Bandes horizontales à gain élevé**, alimentation du module soupçonnée, en cours |
+| IMX678 (module Soho Enterprise SE678MBD-C) | Oui, **en 4 voies** (`/etc/modprobe.d/imx678-mipi.conf`) : 3840×2160 30 i/s, 1916×1080 115 i/s, 1280×720 167 i/s, 640×480 237 i/s, binné 30 i/s (2 voies : 15 / 58 / 125 / 237 / 15) ; Bayer RGGB dans les 4 orientations ; bascule LCG/HCG automatique dès ×8 (HCG ×2,48), gain jusqu'à ×159. Module alimenté en 5 V à part (allumé avant ou avec la carte, jamais à chaud) ; **pas sur le 5 V du connecteur GPIO de la carte** : la carte se fige sous charge (hub USB qui décroche), aucun souci sur une alimentation séparée. **Bandes horizontales à gain élevé, propres au module** (6 à 10 fois celles d'un IMX462 dans les mêmes conditions ; 3 à 4 fois plus faibles en HCG qu'en LCG) : **corrigées au montage des timelapses** (voir plus bas) |
 | IMX462, IMX662 | Drivers et overlays prêts, non essayés |
 
 ---
@@ -271,6 +271,17 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
     accentuées ×1,3, rémanence « comète » en option ; puis vidéo MP4 par le
     moteur d'AllskyStudio (chargé sans interface), avec l'EMA en option. Les
     séquences JPEG gardent le débruiteur DnCNN image par image (`dncnn.nb`).
+  - **Bandes de lignes de l'IMX678** retirées avant le débruitage
+    (`allsky/rowfix.py`, poses dont l'en-tête FITS dit `INSTRUME = IMX678`) :
+    médiane de chaque ligne par couleur, moins sa médiane glissante verticale
+    sur 61 lignes (dégradés, horizon et arbres gardés), soustraite de la
+    ligne ; 10,2 → 2,7 ADU sur une nuit 4K, 150 ms par pose ; FITS laissés
+    bruts (`rowfix: true` dans `session_info.json`).
+  - **Mémoire (carte de 4 Go, sans swap)** : en 4K, lecture anticipée et
+    rendus bornés (un rendu à la fois), H.265 remplacé par H.264 quand il ne
+    tient pas (`video_codec_used`) ; le service est plafonné
+    (`MemoryMax=3300M`) : au pire seul le service est tué, la carte ne fige
+    pas. Pas de zram (essayé : la carte s'enlise au lieu de tuer le service).
   - **Réglages vidéo** (page Timelapse) : cadence 12–60 i/s, qualité (CRF 23
     / 18 / 14), H.264 ou H.265 10 bits, traînée (rémanence ou EMA). La galerie
     peut **rejouer** une session (détection refaite, puis vidéo), y compris

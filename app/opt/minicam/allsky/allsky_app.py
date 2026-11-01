@@ -739,8 +739,14 @@ def compute_global_scale(paths: list, sample: int = 30,
 
 # ─── Video processing (background thread) ────────────────────────────────────
 
-def _render_workers() -> int:
-    return max(1, min(3, (os.cpu_count() or 4) // 2))
+def _render_workers(w: int = 0, h: int = 0) -> int:
+    """Parallel renders of w×h video frames: ~1 GB budget (a 4K render
+    needs ~1 GB, see _RENDER_BYTES_PX; 3 of them OOM-killed the service on
+    the 4 GB A7S), at most 3 and half the cores."""
+    n = max(1, min(3, (os.cpu_count() or 4) // 2))
+    if w and h:
+        n = max(1, min(n, int(1e9 // (_RENDER_BYTES_PX * w * h))))
+    return n
 
 
 def process_video(params: dict,
@@ -804,8 +810,12 @@ def process_video(params: dict,
         ema_state: np.ndarray | None = None
         ema_bg:    np.ndarray | None = None
 
-        with ThreadPoolExecutor(max_workers=_N_IO_WORKERS) as io_pool, \
-             _RenderQueue(render, writer, _render_workers()) as rq:
+        # 4K: ~100 MB per float frame plus the loaders' temporaries — the
+        # default 8 threads / 16-frame window got the service OOM-killed
+        n_io, prefetch = _stack_workers(h, w)
+
+        with ThreadPoolExecutor(max_workers=n_io) as io_pool, \
+             _RenderQueue(render, writer, _render_workers(w, h)) as rq:
             pending: dict[int, object] = {}
             next_submit = 0
 
@@ -816,11 +826,11 @@ def process_video(params: dict,
                         _load_linear_group, load_args[next_submit])
                     next_submit += 1
 
-            _fill_prefetch(_PREFETCH)
+            _fill_prefetch(prefetch)
 
             for i in range(total_frames):
                 frame_f: np.ndarray = pending.pop(i).result()
-                _fill_prefetch(i + 1 + _PREFETCH)
+                _fill_prefetch(i + 1 + prefetch)
 
                 # ── Boost satellites ──────────────────────────────────────
                 if sat_boost > 1.01:
@@ -913,7 +923,7 @@ def process_star_trail(params: dict, progress_cb, done_cb, error_cb):
         ema_bg: np.ndarray | None = None
 
         with ThreadPoolExecutor(max_workers=_N_IO_WORKERS) as pool, \
-             _RenderQueue(render, writer, _render_workers()) as rq:
+             _RenderQueue(render, writer, _render_workers(vw, vh)) as rq:
             pending: dict[int, object] = {}
             next_submit = 0
 

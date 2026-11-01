@@ -12,6 +12,17 @@
 // cadence moitié, gain ≤ ×15,85. Caméra rouverte, page rechargée.
 (() => {
   const IDS = ['gain-input', 'cam-gain', 'seq-gain'];
+  // plafond seulement (pas de pastille ni de case ClearHDR) : gain max du
+  // gain automatique des timelapses, figé à « 1 – 64 » jusque-là alors que le
+  // service plafonne au gain du capteur (IMX477 ×16, IMX678 ×159, IMX585 ×374)
+  const LIMIT_ONLY = ['tl-ag-max'];
+
+  function limit(input, max) {
+    input.max = max;
+    const hint = document.querySelector(`label[for="${input.id}"] .hint`);
+    if (hint) hint.textContent = hint.textContent.replace(/\d+(\.\d+)?(?=\)?\s*$)/, max);
+    if (parseFloat(input.value) > max) input.value = max;
+  }
 
   function badge(input, hcg) {
     const b = document.createElement('span');
@@ -61,15 +72,17 @@
   }
 
   fetch('/api/gain_info').then((r) => r.json()).then((info) => {
+    if (info.gain_max) {
+      LIMIT_ONLY.forEach((id) => {
+        const input = document.getElementById(id);
+        if (input) limit(input, info.gain_max);
+      });
+    }
     let hdrDone = false;
     IDS.forEach((id) => {
       const input = document.getElementById(id);
       if (!input) return;
-      if (info.gain_max) {
-        input.max = info.gain_max;
-        const hint = document.querySelector(`label[for="${id}"] .hint`);
-        if (hint) hint.textContent = hint.textContent.replace(/\d+(\.\d+)?(?=\)?\s*$)/, info.gain_max);
-      }
+      if (info.gain_max) limit(input, info.gain_max);
       if (info.hcg) badge(input, info.hcg);
       if (info.hdr != null && !hdrDone && id !== 'seq-gain') {
         hdrToggle(input, info.hdr);

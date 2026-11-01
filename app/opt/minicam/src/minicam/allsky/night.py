@@ -28,7 +28,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from minicam.allsky import engine
+from minicam.allsky import engine, rowfix
 from minicam.allsky.streaks import StreakDetector
 
 log = logging.getLogger(__name__)
@@ -337,6 +337,72 @@ def queue_video(session_dir: Path, bayer: str, denoise: bool, opts: dict | None 
         _worker.start()
 
 
+# Montage : mémoire de Python au-delà de son niveau de départ, par pixel de
+# vidéo (mesuré 01/11, 4K H264 : +1,2 Go ; images 16 bits en H265 : ×2)
+_VIDEO_PY_BYTES_PX = 150
+
+
+def _video_headroom_gb() -> float | None:
+    """Mémoire encore utilisable par le service : la plus petite de
+    MemAvailable et de la marge de son cgroup (MemoryMax − mémoire anonyme)."""
+    vals = []
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                vals.append(int(line.split()[1]) / 1e6)
+    except OSError:
+        pass
+    try:
+        cg = open("/proc/self/cgroup").read().strip().split("::")[-1]
+        d = Path("/sys/fs/cgroup") / cg.lstrip("/")
+        mx = (d / "memory.max").read_text().strip()
+        if mx != "max":
+            anon = next(int(l.split()[1]) for l in (d / "memory.stat").read_text().splitlines()
+                        if l.startswith("anon "))
+            vals.append((int(mx) - anon) / 1e9)
+    except (OSError, StopIteration, ValueError):
+        pass
+    return min(vals) if vals else None
+
+
+def _fit_codec(app, codec: str, w: int, h: int) -> str:
+    """H265 → H264 quand le montage H265 ne tient pas en mémoire (4K sur
+    l'A7S : x265 ≈ 1,9 Go + images 16 bits ; tué par MemoryMax le 01/11)."""
+    if codec != "h265" or not w or not h:
+        return codec
+    need = app._encoder_mem_gb("h265", w, h) + 2 * _VIDEO_PY_BYTES_PX * w * h / 1e9
+    room = _video_headroom_gb()
+    if room is not None and need > 0.9 * room:
+        log.warning("[allsky] H265 %dx%d : %.1f Go nécessaires, %.1f disponibles → H264",
+                    w, h, need, room)
+        return "h264"
+    return codec
+
+
+def _fits_instrument(f: Path) -> str:
+    try:
+        from astropy.io import fits
+        return str(fits.getheader(f).get("INSTRUME", "")).strip()
+    except Exception:
+        return ""
+
+
+def _video_size(files: list[Path], settings: dict) -> tuple[int, int]:
+    """Taille de la vidéo (FITS : en-tête ; réduite par video_max_width)."""
+    w = h = 0
+    if files and files[0].suffix.lower() == ".fits":
+        try:
+            from astropy.io import fits
+            hd = fits.getheader(files[0])
+            w, h = int(hd["NAXIS1"]), int(hd["NAXIS2"])
+        except Exception:
+            return 0, 0
+    mw = settings.get("video_max_width", "Native")
+    if w and mw not in (None, "", "Native") and int(mw) < w:
+        h, w = round(h * int(mw) / w), int(mw)
+    return w, h
+
+
 def _video_worker() -> None:
     global _app
     # nice 10 pour ce thread et ceux qu'il crée (pools d'AllskyStudio, ffmpeg)
@@ -366,9 +432,13 @@ def _video_worker() -> None:
             src = engine.frames_dir(str(session_dir))
             fits_files = sorted(session_dir.glob("[0-9]*.fits"))
             tdenoise = denoise and npu_model_available(TDENOISE_MODEL)
-            if fits_files and (tdenoise or opts["rem"] > 0):
-                # séquence RAW : débruitage temporel des FITS (traînées
-                # protégées et accentuées) et/ou rémanence, puis montage de ces FITS
+            fix_rows = bool(fits_files) and rowfix.wanted(_fits_instrument(fits_files[0]))
+            if fix_rows:
+                _update_info(session_dir, rowfix=True)
+            if fits_files and (tdenoise or opts["rem"] > 0 or fix_rows):
+                # séquence RAW : bandes de lignes retirées (IMX678), débruitage
+                # temporel des FITS (traînées protégées et accentuées) et/ou
+                # rémanence, puis montage de ces FITS
                 from minicam.allsky.npu import NbgModel
                 from minicam.allsky.tdenoise import SequenceDenoiser
                 tmp = session_dir / ".denoised"
@@ -378,7 +448,7 @@ def _video_worker() -> None:
                         if k % 20 == 0 or k == n:
                             _update_info(session_dir, denoise_progress=f"{k}/{n}")
                     SequenceDenoiser(tmodel, fits_files, session_dir / "streaks.json",
-                                     STREAK_ACCENT).write_all(tmp, progress, opts["rem"])
+                                     STREAK_ACCENT, rowfix=fix_rows).write_all(tmp, progress, opts["rem"])
                 finally:
                     if tmodel is not None:
                         tmodel.close()
@@ -386,6 +456,10 @@ def _video_worker() -> None:
             elif denoise and npu_model_available():
                 from minicam.allsky.npu import NbgModel
                 model = NbgModel(str(NPU_MODEL))
+            codec = _fit_codec(_app, opts["codec"], *_video_size(fits_files, settings))
+            if codec != opts["codec"]:
+                settings["video_codec"] = VIDEO_CODECS[codec]
+                _update_info(session_dir, video_codec_used=codec)
             out = session_dir / "timelapse.mp4"
             # fichier temporaire : un montage interrompu ne détruit pas la vidéo précédente
             part = session_dir / "timelapse.part.mp4"

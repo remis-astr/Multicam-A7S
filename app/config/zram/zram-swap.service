@@ -1,0 +1,21 @@
+# NON INSTALLÉ (01/11) : essayé contre l'OOM du montage 4K, la carte s'est figée
+# (2 Go remplis en secondes, compression ×1,4 sur les images flottantes, pas d'OOM)
+# au lieu de tuer le service. Le plafond MemoryMax de minicam-api le remplace.
+[Unit]
+Description=Swap compressé en RAM (zram, 2 Go) : filet de sécurité contre l'OOM du service Multicam
+DefaultDependencies=no
+Before=swap.target minicam-api.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/modprobe zram num_devices=1
+ExecStart=/bin/sh -c 'cat /sys/block/zram0/comp_algorithm; grep -q lz4 /sys/block/zram0/comp_algorithm && echo lz4 > /sys/block/zram0/comp_algorithm; echo 2G > /sys/block/zram0/disksize'
+ExecStart=/sbin/mkswap /dev/zram0
+ExecStart=/sbin/swapon -p 100 /dev/zram0
+ExecStart=/sbin/sysctl -q vm.swappiness=100
+ExecStop=/sbin/swapoff /dev/zram0
+ExecStop=/bin/sh -c 'echo 1 > /sys/block/zram0/reset'
+
+[Install]
+WantedBy=swap.target
