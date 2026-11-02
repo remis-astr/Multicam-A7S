@@ -131,6 +131,10 @@ class CameraController:
         self._waiters = 0
         # Réglages effectivement sur le capteur à partir de l'image _settle_seq
         self._settle_seq = 0
+        # gain changé sans attente (set_gain_live) : images avant _live_seq
+        # étiquetées avec _live_prev_gain
+        self._live_seq = 0
+        self._live_prev_gain = 0.0
         # Numéros d'image croissants d'un flux à l'autre (redémarrage du flux
         # pendant une pose longue : les attentes en cours restent valables)
         self._seq_base = 0
@@ -340,6 +344,8 @@ class CameraController:
                     exp_us, gain = self._sensor_exp_us, self._sensor_gain
                 else:
                     exp_us, gain = self._prev_exp_us, self._prev_gain
+                if frame.sequence < self._live_seq:
+                    gain = self._live_prev_gain
                 frame.exposure_us, frame.gain = exp_us, gain
                 self._frame = frame
                 self._cond.notify_all()
@@ -408,6 +414,27 @@ class CameraController:
         clamped = max(1.0, min(self.gain_max, gain))
         with self._lock:
             self._write_controls(self.exposure_us, clamped)
+        return clamped
+
+    def set_gain_live(self, gain: float) -> float:
+        """Gain automatique des timelapses : gain écrit sur le capteur sans
+        que les captures attendent qu'il s'applique (set_gain_transient perdait
+        _SETTLE_FRAMES poses à chaque changement : 3 s par pose de 1 s). Le
+        capteur l'applique _SETTLE_FRAMES images plus tard ; d'ici là les images
+        gardent l'étiquette (et le GAIN des FITS) de l'ancien gain. Pas de
+        redémarrage du flux. Ni self.gain ni l'état enregistré ne changent."""
+        clamped = max(1.0, min(self.gain_max, gain))
+        with self._lock:
+            cam = self._cam
+            if cam is None or self.hdr:
+                return self.set_gain_transient(clamped) if cam is not None else clamped
+            _, gain_q4 = self._ctrl_values(self.exposure_us, clamped)
+            cam.set_ctrl(V4L2_CID_GAIN, gain_q4)
+            with self._cond:
+                last = self._frame.sequence if self._frame else -1
+                self._live_prev_gain = self._sensor_gain
+                self._sensor_gain = clamped
+                self._live_seq = last + 1 + _SETTLE_FRAMES
         return clamped
 
     def set_exposure_ms(self, ms: float) -> None:
@@ -716,9 +743,15 @@ class CameraController:
                 self._write_controls(self.exposure_us, self.gain)
         return self._apply_width_crop(frame.array)
 
-    def capture_frame(self) -> Any:
+    def capture_frame(self, fix_rows: bool = False) -> Any:
+        """Image développée (BGR 8 bits). fix_rows : bandes de lignes retirées
+        du RAW avant développement (IMX678, JPEG des timelapses, ≈ 150 ms en 4K)."""
         frame = self._next_frame()
-        return self._develop(self._apply_width_crop(frame.array))
+        raw = self._apply_width_crop(frame.array)
+        if fix_rows:
+            from minicam.allsky import rowfix
+            raw = rowfix.correct_u16(raw)
+        return self._develop(raw)
 
     def capture_preview(self) -> Any:
         """Image couleur de l'aperçu, en pleine résolution (même rendu que

@@ -24,5 +24,26 @@ done
 g++ -O2 -std=c++17 -shared -fPIC -I$inc -I"$tmp" streakprep.cpp "$tmp/streak_gray.a" \
 	"$tmp/streak_bg.a" "$tmp/streak_feat.a" "$tmp/halide_runtime.a" \
 	-o libstreakprep.so -lpthread -ldl
+# night-video render (minicam.allsky.fastrender)
+g++ -O2 -std=c++17 -I$inc render_gen.cpp -o "$tmp/render_gen" \
+	-Wl,--whole-archive $lib/libHalide_GenGen19.a -Wl,--no-whole-archive \
+	-lHalide19 -lpthread -ldl
+"$tmp/render_gen" -g render_mask -o "$tmp" -e static_library,h target=host-no_runtime
+"$tmp/render_gen" -g render_chroma -o "$tmp" -e static_library,h target=host-no_runtime
+"$tmp/render_gen" -g bgr_to_nv12 -o "$tmp" -e static_library,h target=host-no_runtime
+"$tmp/render_gen" -g render_final -f render_final8 -o "$tmp" -e static_library,h \
+	target=host-no_runtime out16=false out.type=uint8
+"$tmp/render_gen" -g render_final -f render_final16 -o "$tmp" -e static_library,h \
+	target=host-no_runtime out16=true out.type=uint16
+mkdir -p "$tmp/rt"
+"$tmp/render_gen" -r halide_runtime -o "$tmp/rt" target=host
+g++ -O2 -std=c++17 -shared -fPIC -I$inc -I"$tmp" render.cpp "$tmp/render_mask.a" \
+	"$tmp/render_chroma.a" "$tmp/bgr_to_nv12.a" "$tmp/render_final8.a" "$tmp/render_final16.a" \
+	"$tmp/rt/halide_runtime.a" -o librender.so -lpthread -ldl
 rm -r "${tmp:?}"
-echo built libdevelop.so libstreakprep.so
+# hardware H.264 encoder of the A733 (needs libcedarc-dev-2.0.0-arm64)
+if [ -f /usr/include/vencoder.h ]; then
+	gcc -O2 -std=c11 -Wall -o aw_venc aw_venc.c -lvencoder -lMemAdapter -lpthread -lm -lrt -ldl
+	echo built aw_venc
+fi
+echo built libdevelop.so libstreakprep.so librender.so

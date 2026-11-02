@@ -692,6 +692,33 @@ elTlAutoGain.addEventListener('change', () => {
   elTlAutoGainOpts.classList.toggle('hidden', !elTlAutoGain.checked);
 });
 
+// « Mesurer » : luminosité d'une pose avec les réglages actuels, dans l'échelle
+// de la cible (RAW linéaire ramené sur 8 bits pour les FITS), puis « Utiliser »
+const elTlAgMeasure = document.getElementById('tl-ag-measure');
+const elTlAgResult  = document.getElementById('tl-ag-result');
+const elTlAgUse     = document.getElementById('tl-ag-use');
+let tlAgMeasured = null;
+elTlAgMeasure.addEventListener('click', async () => {
+  elTlAgMeasure.disabled = true;
+  elTlAgUse.classList.add('hidden');
+  elTlAgResult.textContent = 'mesure…';
+  try {
+    const r = await fetch('/timelapse/auto_gain/measure?mode=' + encodeURIComponent(elTlMode.value));
+    const j = await r.json();
+    if (!r.ok || j.error) throw new Error(j.error || r.status);
+    tlAgMeasured = Math.max(1, Math.round(j.lum));
+    elTlAgResult.textContent = `actuelle : ${j.lum} (gain ×${j.gain}, pose ${j.exposure_ms} ms)`;
+    elTlAgUse.classList.remove('hidden');
+  } catch (e) {
+    elTlAgResult.textContent = 'échec : ' + e.message;
+  } finally {
+    elTlAgMeasure.disabled = false;
+  }
+});
+elTlAgUse.addEventListener('click', () => {
+  if (tlAgMeasured != null) elTlAgTarget.value = tlAgMeasured;
+});
+
 let tlPreviewTimer = null;
 
 // Options allsky : cochées comme la dernière fois ; débruitage grisé sans NPU/modèle
@@ -707,7 +734,12 @@ for (const id of ['tl-allsky-video', 'tl-allsky-denoise', 'tl-allsky-streaks', '
     if (ev.checked) st.checked = true;
   };
   ev.addEventListener('change', sync);
-  st.addEventListener('change', () => { if (!st.checked) { ev.checked = false; sync(); } });
+  // débruitage temporel : il protège les traînées repérées par la détection ;
+  // sans elle, un satellite est fondu sur 5 poses (« soucoupe »)
+  const dn = document.getElementById('tl-allsky-denoise');
+  dn.addEventListener('change', () => { if (dn.checked) st.checked = true; });
+  st.addEventListener('change', () => { if (!st.checked) { ev.checked = false; dn.checked = false; sync(); } });
+  if (dn.checked) st.checked = true;
   sync();
 }
 fetch('/allsky/capabilities').then(r => r.json()).then(c => {
@@ -810,7 +842,7 @@ elBtnTlStart.addEventListener('click', () => {
   }
   if (elTlAutoGain.checked) {
     msg.auto_gain        = true;
-    msg.auto_gain_target = parseFloat(elTlAgTarget.value) || 80;
+    msg.auto_gain_target = parseFloat(elTlAgTarget.value) || 30;
     msg.auto_gain_max    = parseFloat(elTlAgMax.value)    || 16;
   }
   send(msg);

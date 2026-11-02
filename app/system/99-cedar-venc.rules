@@ -1,0 +1,4 @@
+# Encodeur vidéo matériel de l'A733 (Cedarc, native/aw_venc) utilisable par le
+# service minicam-api (utilisateur radxa, groupe video) sans root
+KERNEL=="cedar_dev*", GROUP="video", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="video", MODE="0660"

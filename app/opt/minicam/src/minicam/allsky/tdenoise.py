@@ -30,6 +30,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -43,12 +45,22 @@ log = logging.getLogger("minicam.allsky")
 
 FRAMES = 5
 ZERO, STEP = 64, 0.125
+# poses débruitées en même temps (write_all) : pendant que le NPU passe une
+# pose, le processeur prépare la suivante (le NPU est pris à tour de rôle)
+WORKERS = 2
 CLIP = (-8.0, 23.875)
 
 
 def pack(raw: np.ndarray, black: float) -> np.ndarray:
     r = raw.astype(np.float32) - black
     return np.stack([r[0::2, 0::2], r[0::2, 1::2], r[1::2, 0::2], r[1::2, 1::2]])
+
+
+def quantize(x: np.ndarray) -> np.ndarray:
+    """Entrée uint8 du modèle : np.clip(np.round(np.clip(x, *CLIP) / STEP + ZERO),
+    0, 255) — même arrondi au pair (OpenCV, ×8 exact), 15× plus rapide."""
+    c = np.clip(x, *CLIP)
+    return cv2.convertScaleAbs(c.reshape(-1, c.shape[-1]), alpha=1.0 / STEP, beta=ZERO).reshape(c.shape)
 
 
 def unpack(p: np.ndarray, black: float) -> np.ndarray:
@@ -74,6 +86,7 @@ class StreakMasks:
                 self.segs.setdefault(int(s["frame"]), []).append(
                     tuple(s[c] / 2 for c in ("x1", "y1", "x2", "y2")))
         self._cache: dict[int, tuple] = {}
+        self._lock = threading.Lock()
 
     def __len__(self) -> int:
         return len(self.segs)
@@ -81,11 +94,12 @@ class StreakMasks:
     def get(self, k: int, default=None):
         if k not in self.segs:
             return default
-        if k not in self._cache:
-            if len(self._cache) > 2 * FRAMES:
-                self._cache.pop(min(self._cache))
-            self._cache[k] = self._draw(self.segs[k])
-        return self._cache[k]
+        with self._lock:
+            if k not in self._cache:
+                if len(self._cache) > 2 * (FRAMES + WORKERS):
+                    self._cache.pop(min(self._cache))
+                self._cache[k] = self._draw(self.segs[k])
+            return self._cache[k]
 
     def _draw(self, segs: list) -> tuple:
         wide = np.zeros(self.shape, np.uint8)
@@ -124,6 +138,17 @@ class Remanence:
         return bg + out
 
 
+class _Serial:
+    """Le modèle NPU pris à tour de rôle par les fils de write_all."""
+
+    def __init__(self, model, lock: threading.Lock) -> None:
+        self.model, self.lock, self.in_shape = model, lock, model.in_shape
+
+    def run(self, x):
+        with self.lock:
+            return self.model.run(x)
+
+
 class SequenceDenoiser:
     def __init__(self, model, files: list[Path], streaks_json: Path | None = None,
                  accent: float = 1.0, rowfix: bool = False) -> None:
@@ -144,6 +169,9 @@ class SequenceDenoiser:
         shape = self._planes(0).shape[1:]
         self.masks = StreakMasks(streaks_json, shape) if streaks_json else {}
         self._cache: dict[int, np.ndarray] = {}
+        self._loading: dict[int, threading.Event] = {}
+        self._lock = threading.Lock()
+        self._npu = threading.Lock()
 
     def _planes(self, k: int) -> np.ndarray:
         raw = fits.getdata(self.files[k])
@@ -152,11 +180,39 @@ class SequenceDenoiser:
         return pack(raw, self.black)
 
     def _norm(self, k: int) -> np.ndarray:
-        if k not in self._cache:
-            if len(self._cache) > 2 * FRAMES:
-                self._cache.pop(min(self._cache))
-            self._cache[k] = self._planes(k) / self.sigma
-        return self._cache[k]
+        return self._entry(k)[0]
+
+    def _u8(self, k: int) -> np.ndarray:
+        return self._entry(k)[1]
+
+    def _entry(self, k: int) -> tuple:
+        """(pose k normalisée, sa quantification), lues une fois même si
+        plusieurs fils les demandent."""
+        while True:
+            with self._lock:
+                v = self._cache.get(k)
+                if v is not None:
+                    return v
+                ev = self._loading.get(k)
+                mine = ev is None
+                if mine:
+                    ev = self._loading[k] = threading.Event()
+            if not mine:
+                ev.wait()
+                continue        # évincée entre-temps : relue
+            try:
+                p = self._planes(k) / self.sigma
+                # quantifiée une fois ici (la pose entre dans FRAMES fenêtres)
+                v = (p, quantize(p) if self.model is not None else None)
+                with self._lock:
+                    if len(self._cache) > 2 * (FRAMES + WORKERS):
+                        self._cache.pop(min(self._cache))
+                    self._cache[k] = v
+                return v
+            finally:
+                with self._lock:
+                    del self._loading[k]
+                ev.set()
 
     def frame(self, k: int) -> np.ndarray:
         """Pose k débruitée (RAW float32 pleine résolution, noir compris)."""
@@ -169,15 +225,15 @@ class SequenceDenoiser:
         centre = self._norm(k)
         stack = []
         for j in ks:
-            p = self._norm(j)
             m = self.masks.get(self.idx[j], (None,))[0] if j != k else None
-            if m is not None:
-                p = p * (1 - m) + centre * m
-            stack.append(p)
-        x = np.clip(np.concatenate(stack), *CLIP)
-        u8 = np.clip(np.round(x / STEP + ZERO), 0, 255).astype(np.uint8)
+            if m is None:
+                stack.append(self._u8(j))
+            else:
+                # traînée d'une voisine : sa zone remplacée par la pose centrale
+                stack.append(quantize(self._norm(j) * (1 - m) + centre * m))
+        u8 = np.concatenate(stack)
         # plus grand que l'entrée du modèle (IMX477…) : tuiles recouvrantes
-        corr = run_tiled(self.model, u8, margin=48)
+        corr = run_tiled(_Serial(self.model, self._npu), u8, margin=48)
         out = centre + corr
         m = self.masks.get(self.idx[k])
         if m is not None:
@@ -191,9 +247,22 @@ class SequenceDenoiser:
         d'effacement de la traînée par pose (0 = aucune)."""
         out_dir.mkdir(parents=True, exist_ok=True)
         rem = Remanence(remanence) if remanence > 0 else None
+        n = len(self.files)
+        workers = WORKERS if self.model is not None else 1
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tdenoise")
+        pending = {k: pool.submit(self.frame, k) for k in range(min(workers, n))}
+        try:
+            return self._write_in_order(out_dir, pool, pending, workers, rem, progress)
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+    def _write_in_order(self, out_dir, pool, pending, workers, rem, progress) -> list[Path]:
         written = []
+        n = len(self.files)
         for k, f in enumerate(self.files):
-            raw = self.frame(k)
+            raw = pending.pop(k).result()
+            if k + workers < n:
+                pending[k + workers] = pool.submit(self.frame, k + workers)
             if rem is not None:
                 raw = unpack(rem.apply(pack(raw, self.black)), self.black)
             hd = fits.getheader(f)

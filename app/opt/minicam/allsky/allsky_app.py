@@ -204,7 +204,27 @@ class _AsyncWriter:
         # 7 MP (x264 1.8, x265 2.3 — measured); trimmed: x264 0.7, x265 1.5.
         big = w * h > _ENC_BIG_PX
         self.bits = 16 if codec == "h265" else 8
-        if codec == "mp4v":
+        self._venc = None
+        self._venc_log = None
+        if codec == "h264" and _HW_H264 is not None:
+            # hardware encoder -> H.264 Annex-B -> ffmpeg stream copy into MP4
+            # (BT.709 limited range tagged in the bitstream)
+            codec = self.codec = "h264_hw"
+            self._venc_log = tempfile.TemporaryFile()
+            self._venc = subprocess.Popen(_HW_H264.cmd(self.size, fps, crf), stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=self._venc_log)
+            cmd = [_FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+                   # -r on the input: the encoder's SPS timing (time_scale
+                   # 1200000) otherwise gives a wrong duration (0.3 s for 2 s)
+                   "-r", str(fps), "-f", "h264", "-i", "-", "-c:v", "copy",
+                   "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1"
+                             ":matrix_coefficients=1:video_full_range_flag=0",
+                   "-movflags", "+faststart", path]
+            self._log = tempfile.TemporaryFile()
+            self._proc = subprocess.Popen(cmd, stdin=self._venc.stdout,
+                                          stdout=subprocess.DEVNULL, stderr=self._log)
+            self._venc.stdout.close()
+        elif codec == "mp4v":
             self._w = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, self.size)
         else:
             gpu = codec == "h264_gpu"
@@ -218,10 +238,11 @@ class _AsyncWriter:
                     "-x265-params", "log-level=error"
                     + (":frame-threads=1:rc-lookahead=5:bframes=2:ctu=32:pools=4" if big else "")]
                    if codec == "h265" else
-                   ["-c:v", "libx264", "-preset", "medium", "-crf", str(int(crf)),
-                    "-pix_fmt", "yuv420p", "-profile:v", "high"]
-                   + (["-threads", "4", "-x264-params", "sliced-threads=1:rc-lookahead=10"]
-                      if big else []))
+                   # big frames: preset veryfast — 4K on the A7S 0.56 s per frame
+                   # instead of 2.9 s (medium + sliced threads), file no larger
+                   # on night skies at the same CRF (measured 02/11)
+                   ["-c:v", "libx264", "-preset", "veryfast" if big else "medium",
+                    "-crf", str(int(crf)), "-pix_fmt", "yuv420p", "-profile:v", "high"])
             cmd = [_FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
                    *(["-vaapi_device", _VAAPI_DEV] if gpu else []),
                    "-f", "rawvideo", "-pix_fmt", "bgr48le" if self.bits == 16 else "bgr24",
@@ -241,16 +262,23 @@ class _AsyncWriter:
         self._max = max_pending
 
     def isOpened(self) -> bool:
+        if self._venc is not None and self._venc.poll() is not None:
+            return False
         if self._proc is not None:
             return self._proc.poll() is None
         return self._w.isOpened()
 
     def _ffmpeg_log(self) -> str:
-        try:
-            self._log.seek(0)
-            return self._log.read().decode("utf-8", "replace").strip()[-1500:]
-        except Exception:
-            return ""
+        out = ""
+        for f in (self._venc_log, self._log):
+            if f is None:
+                continue
+            try:
+                f.seek(0)
+                out += f.read().decode("utf-8", "replace").strip()[-1500:] + "\n"
+            except Exception:
+                pass
+        return out.strip()
 
     def _write(self, frame: np.ndarray) -> None:
         frame = _orient(frame, self.orient)
@@ -263,6 +291,13 @@ class _AsyncWriter:
             frame = (frame >> 8).astype(np.uint8)
         if self._proc is None:
             self._w.write(np.ascontiguousarray(frame))
+            return
+        if self._venc is not None:
+            try:
+                self._venc.stdin.write(memoryview(_HW_H264.nv12(frame)))
+            except (BrokenPipeError, OSError):
+                self._venc.wait()
+                raise RuntimeError("L'encodeur matériel s'est arrêté :\n" + self._ffmpeg_log())
             return
         try:
             self._proc.stdin.write(memoryview(np.ascontiguousarray(frame)))
@@ -288,7 +323,18 @@ class _AsyncWriter:
         finally:
             self._pool.shutdown(wait=True)
             self._pool = None
-            if self._proc is not None:
+            if self._venc is not None:
+                try:
+                    self._venc.stdin.close()
+                except OSError:
+                    pass
+                if self._venc.wait() != 0 and not self.error:
+                    self.error = "Échec de l'encodeur matériel :\n" + self._ffmpeg_log()
+                if self._proc.wait() != 0 and not self.error:
+                    self.error = "Échec de l'empaquetage ffmpeg :\n" + self._ffmpeg_log()
+                self._venc_log.close()
+                self._log.close()
+            elif self._proc is not None:
                 try:
                     self._proc.stdin.close()
                 except OSError:
@@ -739,6 +785,51 @@ def compute_global_scale(paths: list, sample: int = 30,
 
 # ─── Video processing (background thread) ────────────────────────────────────
 
+# Large frames are rendered in horizontal strips on several threads (the
+# numpy/OpenCV steps release the GIL): 4K timelapse render 4.1 s on one core.
+# Only when every enabled step is local — the large-scale ones (local
+# contrast, HDR, wavelet denoise/detail, star reduction) see the whole frame.
+_STRIP_MIN_PX = 4_000_000
+# Optional native renderer (set by the embedding app, e.g. Multicam's Halide
+# build): fn(renderer, frame, p, bits) -> quantised frame, or None when the
+# settings are not covered (then the numpy render below is used)
+_FAST_RENDER = None
+# Optional hardware H.264 encoder (set by the embedding app): object with
+# cmd(size, fps, crf) -> argv of an encoder reading NV12 on stdin and writing
+# Annex-B H.264 on stdout, and nv12(bgr_u8) -> NV12 bytes. Used for "h264".
+_HW_H264 = None
+_STRIP_MARGIN = 32           # > the widest local filter (chroma blur at half res)
+_STRIP_POOL: "ThreadPoolExecutor | None" = None
+
+
+def _strips_ok(r: dict) -> bool:
+    return not any(float(r.get(k, 0.0) or 0.0) > 0 for k in ("lce", "hdr", "denoise", "detail", "stars"))
+
+
+def _render_strips(renderer: "_FrameRenderer", frame: np.ndarray, p, bits: int) -> np.ndarray:
+    """renderer.render + _quantize, strip by strip in parallel; same pixels
+    as the whole-frame render (each strip carries _STRIP_MARGIN rows of
+    context, even offsets keep the half-resolution chroma grid)."""
+    global _STRIP_POOL
+    h = frame.shape[0]
+    n = max(2, min(8, os.cpu_count() or 4))
+    if _STRIP_POOL is None:
+        _STRIP_POOL = ThreadPoolExecutor(max_workers=n, thread_name_prefix="strip")
+    step = -(-h // n) + 1 & ~1
+    bounds = [(y, min(h, y + step)) for y in range(0, h, step)]
+    out = np.empty(frame.shape[:2] + (3,), np.uint16 if bits == 16 else np.uint8)
+
+    def one(b):
+        y0, y1 = b
+        a0, a1 = max(0, y0 - _STRIP_MARGIN), min(h, y1 + _STRIP_MARGIN)
+        q = _quantize(renderer.render(frame[a0:a1].copy(), p), bits)
+        out[y0:y1] = q[y0 - a0:y0 - a0 + (y1 - y0)]
+
+    for f in [_STRIP_POOL.submit(one, b) for b in bounds]:
+        f.result()
+    return out
+
+
 def _render_workers(w: int = 0, h: int = 0) -> int:
     """Parallel renders of w×h video frames: ~1 GB budget (a 4K render
     needs ~1 GB, see _RENDER_BYTES_PX; 3 of them OOM-killed the service on
@@ -804,7 +895,15 @@ def process_video(params: dict,
         else:
             load_args = [([paths[i]], first_img, cfg) for i in range(total_frames)]
 
+        strips = w * h >= _STRIP_MIN_PX and _strips_ok(params["render"])
+
         def render(frame, p):
+            if _FAST_RENDER is not None:
+                out = _FAST_RENDER(renderer, frame, p, writer.bits)
+                if out is not None:
+                    return out
+            if strips:
+                return _render_strips(renderer, frame, p, writer.bits)
             return _quantize(renderer.render(frame, p), writer.bits)
 
         ema_state: np.ndarray | None = None

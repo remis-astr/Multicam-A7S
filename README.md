@@ -277,11 +277,34 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
     sur 61 lignes (dégradés, horizon et arbres gardés), soustraite de la
     ligne ; 10,2 → 2,7 ADU sur une nuit 4K, 150 ms par pose ; FITS laissés
     bruts (`rowfix: true` dans `session_info.json`).
+  - **Vitesse du montage 4K** (nuit JPEG du 01/11, sans débruitage) : 5,0 →
+    **0,84 s par pose**. Rendu d'AllskyStudio en **Halide** (`native/render_gen.cpp`,
+    `allsky/fastrender.py` : 4,2 → 0,47 s par image 4K, ≤ 1 niveau d'écart sur
+    0,001 % des pixels ; repli numpy pour contraste local, HDR, ondelettes) ;
+    **encodeur H.264 matériel de l'A733** (`native/aw_venc.c`, bibliothèque
+    Allwinner `libcedarc-dev-2.0.0-arm64` du dépôt Radxa — la 3.0.0 ne crée pas
+    l'encodeur —, `/dev/cedar_dev_ve2`, règle udev `system/99-cedar-venc.rules`) :
+    QP fixe = CRF + 4, profil High, sans le saut de blocs des réglages de
+    vidéosurveillance, NV12 BT.709 par Halide, MP4 par `ffmpeg -c copy` ;
+    ≈ 0,02 s de processeur par image 4K au lieu de 3,2 s (x264), x264 en repli.
+    Débruitage temporel des FITS 4K 2,43 → **0,92 s par pose** (2 poses en
+    parallèle, chaque pose quantifiée une fois ; résultat identique au bit près).
+  - **Débruitage ⇒ détection** : cocher le débruitage active la détection des
+    traînées, qui protège les objets mobiles (sans elle, un satellite est fondu
+    sur 5 poses) ; « Refaire la vidéo » d'une séance FITS sans détection
+    enregistrée lance un rejeu.
   - **Mémoire (carte de 4 Go, sans swap)** : en 4K, lecture anticipée et
     rendus bornés (un rendu à la fois), H.265 remplacé par H.264 quand il ne
     tient pas (`video_codec_used`) ; le service est plafonné
     (`MemoryMax=3300M`) : au pire seul le service est tué, la carte ne fige
     pas. Pas de zram (essayé : la carte s'enlise au lieu de tuer le service).
+  - **Gain automatique** : la « luminosité cible » est la moyenne du RAW
+    linéaire ramenée sur 0–255 (bien plus sombre que l'aperçu étiré, défaut 30) ;
+    bouton **« Mesurer »** (une pose aux réglages actuels, dans la même échelle)
+    puis « Utiliser ». Le gain s'écrit sans faire perdre de poses (il ne change
+    que si la luminosité s'écarte de plus de 15 % de la cible), le GAIN des FITS
+    suit le gain réellement appliqué ; le plafond du champ suit le capteur.
+  - **JPEG de l'IMX678** : bandes de lignes retirées du RAW avant développement.
   - **Réglages vidéo** (page Timelapse) : cadence 12–60 i/s, qualité (CRF 23
     / 18 / 14), H.264 ou H.265 10 bits, traînée (rémanence ou EMA). La galerie
     peut **rejouer** une session (détection refaite, puis vidéo), y compris
@@ -304,7 +327,7 @@ app/                         application (installée dans /opt/minicam)
     camera/request.py        équivalents de request/MappedArray de Picamera2
     camera/sensors.py        profils capteurs et modes
     api/                     routes HTTP et WebSocket (reprises de Multicam, adaptées)
-  opt/minicam/native/        Halide : rendu de l'aperçu (develop_gen.cpp), calculs du détecteur de traînées (streakprep_gen.cpp), build.sh
+  opt/minicam/native/        Halide : rendu de l'aperçu (develop_gen.cpp), détecteur de traînées (streakprep_gen.cpp), rendu des vidéos de nuit (render_gen.cpp) ; encodeur matériel aw_venc.c ; build.sh
   opt/minicam/web/           interface web de Multicam (adaptée : page Système, balance des blancs)
   opt/minicam/allsky/        moteur AllskyStudio (copie de allsky_app.py)
   opt/minicam/npu/           modèles pour le NPU (StreakNet, débruiteurs, retrait des étoiles) et gradnet.onnx (CPU)
@@ -391,8 +414,10 @@ sh app/install.sh
 ```
 
 Installe le code dans `/opt/minicam` (photos dans `/photos`, état dans
-`/var/lib/minicam`), compile le rendu Halide si `libhalide19-dev` est
-présent, installe les droits limités et active le service `minicam-api`.
+`/var/lib/minicam`), installe la bibliothèque Cedarc 2.0 si le dépôt Radxa la
+propose, compile le rendu Halide si `libhalide19-dev` est présent (et
+l'encodeur `aw_venc` si Cedarc est là), installe les droits limités (règles
+udev des LED et de l'encodeur) et active le service `minicam-api`.
 La même commande sert aux mises à jour.
 
 Droits accordés sans mot de passe à l'utilisateur `radxa`, et **seulement

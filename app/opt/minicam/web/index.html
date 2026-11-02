@@ -171,7 +171,14 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         <div id="tl-auto-gain-opts" class="hidden" style="display:flex;flex-direction:column;gap:8px;">
           <div class="field">
             <label for="tl-ag-target">Luminosité cible <span class="hint">0 – 255</span></label>
-            <input type="number" id="tl-ag-target" class="value-input" min="10" max="200" step="5" value="80">
+            <input type="number" id="tl-ag-target" class="value-input" min="1" max="200" step="1" value="30"
+                   title="Moyenne de toute l'image en RAW linéaire (noir compris), ramenée sur 0–255 : bien plus sombre que l'aperçu étiré. La nuit, un ciel correct donne environ 20–35.">
+          </div>
+          <div class="field" style="flex-wrap:wrap;gap:6px;">
+            <button id="tl-ag-measure" class="btn-small" type="button"
+                    title="Une pose avec les réglages actuels (pose, gain) : sa luminosité dans l'échelle de la cible">Mesurer</button>
+            <span id="tl-ag-result" class="hint"></span>
+            <button id="tl-ag-use" class="btn-small hidden" type="button" title="Reprendre cette valeur comme cible">Utiliser</button>
           </div>
           <div class="field">
             <label for="tl-ag-max">Gain max <span class="hint">1 – 64</span></label>
@@ -184,7 +191,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <input type="checkbox" id="tl-allsky-video">
         </div>
         <div class="field check">
-          <label for="tl-allsky-denoise" title="Débruitage par le NPU avant le montage. Séquences FITS : débruitage temporel sur 5 poses (bruit du fond ÷5, traînées gardées et légèrement accentuées, ~0,3 s par pose 1080p). Séquences JPEG/PNG : ancien débruiteur image par image.">Débruitage NPU de la vidéo</label>
+          <label for="tl-allsky-denoise" title="Débruitage par le NPU avant le montage. Séquences FITS : débruitage temporel sur 5 poses (bruit du fond ÷5, traînées gardées et légèrement accentuées, ~0,3 s par pose 1080p) ; active la détection des traînées, sans laquelle un satellite serait fondu sur 5 poses. Séquences JPEG/PNG : ancien débruiteur image par image.">Débruitage NPU de la vidéo</label>
           <input type="checkbox" id="tl-allsky-denoise">
         </div>
         <div class="field">

@@ -68,6 +68,13 @@ def load(path: str):
     spec = importlib.util.spec_from_file_location("allsky_app", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    # rendu des vidéos de nuit en Halide quand native/librender.so est là
+    from minicam.allsky import fastrender
+    if fastrender.available():
+        mod._FAST_RENDER = lambda renderer, frame, p, bits: fastrender.render(mod, renderer, frame, p, bits)
+        if fastrender.hw_h264_available():
+            # H.264 des vidéos de nuit sur l'encodeur matériel de l'A733
+            mod._HW_H264 = types.SimpleNamespace(cmd=fastrender.hw_h264_cmd, nv12=fastrender.nv12)
     return mod
 
 
@@ -197,8 +204,26 @@ def night_video(app, src_dir: str, out_path: str, settings: dict | None = None,
         import numpy as np
         np.clip(out, 0.0, 1.0, out=out)
 
+    # rendu Halide : il contourne cls.render, le débruitage s'applique à sa
+    # sortie quantifiée (le modèle prend de l'uint8 de toute façon)
+    fast = getattr(app, "_FAST_RENDER", None)
+
+    def fast_denoised(renderer, frame, prm, bits):
+        q = fast(renderer, frame, prm, bits)
+        if q is None:
+            return None
+        import numpy as np
+        x = q.astype(np.float32) * np.float32(1.0 / (65535.0 if bits == 16 else 255.0))
+        x -= denoise_residual(denoise, x)
+        np_clip(x)
+        return app._quantize(x, bits)
+
     cls.render = render
+    if fast is not None:
+        app._FAST_RENDER = fast_denoised
     try:
         return run(app.process_video, p, progress)
     finally:
         cls.render = original
+        if fast is not None:
+            app._FAST_RENDER = fast

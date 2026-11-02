@@ -133,8 +133,10 @@ class NightSession:
         self.video = bool(options.get("allsky_video"))
         self.denoise = bool(options.get("allsky_denoise")) and (
             npu_model_available() or npu_model_available(TDENOISE_MODEL))
-        # le mode « événements » a besoin de la détection
-        self.streaks = bool(options.get("allsky_streaks") or options.get("allsky_events_only"))
+        # le mode « événements » a besoin de la détection, le débruitage
+        # temporel aussi (traînées protégées, sinon fondues sur 5 poses)
+        self.streaks = bool(options.get("allsky_streaks") or options.get("allsky_events_only")
+                            or self.denoise)
         self.video_opts = video_opts(options)
         self.detector = _streak_detector() if self.streaks else None
         if self.detector is not None:

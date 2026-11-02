@@ -15,12 +15,67 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from minicam.api.routes_capture import _write_fits, cv2_bayer_code, fits_black_level, unpack_raw
-from minicam.allsky import night
+from minicam.allsky import night, rowfix
 
 log = logging.getLogger(__name__)
 router = APIRouter()
+
+# gain automatique des timelapses : écart relatif de luminosité à la cible au-delà
+# duquel le gain change, poses ignorées ensuite (le capteur applique le gain
+# 2 images plus tard)
+AUTO_GAIN_STEP = 0.15
+AUTO_GAIN_HOLD = 3
 TIMELAPSE_DIR = Path("/timelapse")
 
+
+def _mean_lum(camera, frame_data, raw: bool) -> float:
+    """Luminosité mesurée par le gain automatique des timelapses : moyenne de
+    toute l'image ramenée sur 8 bits (RAW linéaire, noir compris), la grandeur
+    que vise « Luminosité cible »."""
+    if raw and frame_data[0].dtype == np.uint16:
+        # A7S : RAW déjà dépaqueté (uint16) — moyenne sous-échantillonnée
+        # ramenée sur 8 bits, comme les autres modes.
+        mean_lum = float(frame_data[0][::8, ::8].mean()) / 2 ** (camera.raw_bits - 8) + 1e-6
+    elif raw:
+        # Quick brightness estimate straight from the packed bytes,
+        # skipping the sub-byte LSB group (last byte of each pack
+        # group): those "coarse" bytes already approximate
+        # pixel >> (bits - 8), so no need for a full unpack here.
+        # Row stride can be padded beyond the tight packed width
+        # (see unpack_raw docstring) — slice to the real width
+        # first or padding bytes bleed into the average.
+        width = camera.raw_size[0]
+        if camera.raw_bits == 12:
+            tight = frame_data[0][:, : (width // 2) * 3]
+            flat = tight.reshape(-1)
+            mean_lum = float((flat[0::3].mean() + flat[1::3].mean()) / 2) + 1e-6
+        else:  # 10-bit packed: 4 coarse bytes per 5-byte group
+            tight = frame_data[0][:, : (width // 4) * 5]
+            flat = tight.reshape(-1)
+            coarse = flat[: len(flat) // 5 * 5].reshape(-1, 5)[:, :4]
+            mean_lum = float(coarse.mean()) + 1e-6
+    else:
+        mean_lum = float(np.mean(frame_data)) + 1e-6
+    return mean_lum
+
+
+@router.get("/timelapse/auto_gain/measure")
+async def auto_gain_measure(request: Request) -> JSONResponse:
+    """Une pose RAW avec les réglages actuels de l'aperçu → luminosité dans
+    l'échelle de « Luminosité cible » (bouton « Mesurer » de la page)."""
+    if getattr(request.app.state, "tl_running", False):
+        return JSONResponse({"error": "séquence en cours"}, status_code=409)
+    camera = request.app.state.camera
+    # même grandeur que la séquence : RAW pour raw_fits, image développée sinon
+    raw = request.query_params.get("mode", "raw_fits") == "raw_fits"
+    loop = asyncio.get_running_loop()
+    try:
+        frame_data = await loop.run_in_executor(None, camera.capture_raw if raw else camera.capture_frame)
+        lum = _mean_lum(camera, frame_data, raw)
+    except Exception as e:
+        return JSONResponse({"error": str(e)[:200]}, status_code=500)
+    return JSONResponse({"lum": round(lum, 1), "gain": round(float(camera.gain), 2),
+                         "exposure_ms": round(camera.exposure_us / 1000, 1)})
 
 @router.get("/timelapse/last.jpg")
 async def timelapse_last_jpg(request: Request) -> Response:
@@ -319,7 +374,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     mode             = params.get("mode", "isp_jpeg")
     end_str          = params.get("end_time", "23:59")
     auto_gain        = bool(params.get("auto_gain", False))
-    auto_gain_target = float(params.get("auto_gain_target", 80.0))
+    auto_gain_target = float(params.get("auto_gain_target", 30.0))
     auto_gain_max    = float(params.get("auto_gain_max", 16.0))
     interval_s       = max(0.0, float(params.get("interval_s", 0) or 0))
 
@@ -347,6 +402,11 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
         session_info["auto_gain_max"]    = auto_gain_max
     if interval_s > 0:
         session_info["interval_s"] = interval_s
+    # JPEG/PNG de l'IMX678 : bandes de lignes retirées du RAW avant développement
+    # (les FITS restent bruts, corrigés au montage)
+    fix_rows = mode != "raw_fits" and rowfix.wanted(camera.sensor)
+    if fix_rows:
+        session_info["rowfix"] = True
     (session_dir / "session_info.json").write_text(json.dumps(session_info))
 
     # Allsky : traînées pendant la séquence, vidéo MP4 à la fin (options de la page)
@@ -372,6 +432,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     last_broadcast = 0.0
     _sent_terminal = False
     tl_gain = camera.gain   # tracks current auto-gain value (separate from camera.gain)
+    ag_hold = 0             # poses à ignorer après un changement (gain pas encore appliqué)
 
     try:
         # All modes (raw_fits and the ISP modes alike) capture at whatever
@@ -400,7 +461,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
             if mode == "raw_fits":
                 frame_data = await loop.run_in_executor(None, camera.capture_raw)
             else:
-                frame_data = await loop.run_in_executor(None, camera.capture_frame)
+                frame_data = await loop.run_in_executor(None, camera.capture_frame, fix_rows)
 
             t_now = time.monotonic()
             interval_ms = int((t_now - t_last_capture) * 1000)
@@ -410,37 +471,19 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
 
             # Auto-gain: measure brightness of the just-captured frame and adjust
             # gain for the next one.
+            # Sans attente : le capteur applique le gain 2 images plus tard,
+            # aucune pose n'est perdue ; changé seulement quand la luminosité
+            # s'écarte de plus de AUTO_GAIN_STEP de la cible (la nuit, rarement).
             if auto_gain:
-                if mode == "raw_fits" and frame_data[0].dtype == np.uint16:
-                    # A7S : RAW déjà dépaqueté (uint16) — moyenne sous-échantillonnée
-                    # ramenée sur 8 bits, comme les autres modes.
-                    mean_lum = float(frame_data[0][::8, ::8].mean()) / 2 ** (camera.raw_bits - 8) + 1e-6
-                elif mode == "raw_fits":
-                    # Quick brightness estimate straight from the packed bytes,
-                    # skipping the sub-byte LSB group (last byte of each pack
-                    # group): those "coarse" bytes already approximate
-                    # pixel >> (bits - 8), so no need for a full unpack here.
-                    # Row stride can be padded beyond the tight packed width
-                    # (see unpack_raw docstring) — slice to the real width
-                    # first or padding bytes bleed into the average.
-                    width = camera.raw_size[0]
-                    if camera.raw_bits == 12:
-                        tight = frame_data[0][:, : (width // 2) * 3]
-                        flat = tight.reshape(-1)
-                        mean_lum = float((flat[0::3].mean() + flat[1::3].mean()) / 2) + 1e-6
-                    else:  # 10-bit packed: 4 coarse bytes per 5-byte group
-                        tight = frame_data[0][:, : (width // 4) * 5]
-                        flat = tight.reshape(-1)
-                        coarse = flat[: len(flat) // 5 * 5].reshape(-1, 5)[:, :4]
-                        mean_lum = float(coarse.mean()) + 1e-6
+                if ag_hold > 0:
+                    ag_hold -= 1
                 else:
-                    mean_lum = float(np.mean(frame_data)) + 1e-6
-                new_gain = tl_gain * (auto_gain_target / mean_lum) ** 0.3
-                tl_gain = await loop.run_in_executor(
-                    None, camera.set_gain_transient,
-                    max(1.0, min(auto_gain_max, new_gain))
-                )
-                log.debug("TL auto-gain frame=%d lum=%.1f gain=%.2f", frame_count, mean_lum, tl_gain)
+                    mean_lum = _mean_lum(camera, frame_data, mode == "raw_fits")
+                    new_gain = max(1.0, min(auto_gain_max, tl_gain * (auto_gain_target / mean_lum) ** 0.3))
+                    if abs(auto_gain_target / mean_lum - 1) >= AUTO_GAIN_STEP and abs(new_gain - tl_gain) > 0.01:
+                        tl_gain = await loop.run_in_executor(None, camera.set_gain_live, new_gain)
+                        ag_hold = AUTO_GAIN_HOLD
+                        log.info("TL auto-gain frame=%d lum=%.1f -> gain %.2f", frame_count, mean_lum, tl_gain)
 
             log.debug("TL frame %d interval=%dms", frame_count, interval_ms)
 
@@ -547,7 +590,14 @@ async def session_make_video(request: Request, sid: str) -> JSONResponse:
         body = {}
     denoise = bool(body.get("denoise")) and _denoise_available()
     opts = night.video_opts(body)
-    night.queue_video(path, night.session_bayer(path, _camera_bayer(request)), denoise, opts)
+    bayer = night.session_bayer(path, _camera_bayer(request))
+    # FITS débruités sans détection enregistrée : les traînées ne seraient pas
+    # protégées → rejeu (détection puis vidéo) à la place
+    if denoise and not (path / "streaks.json").exists() and next(path.glob("[0-9]*.fits"), None):
+        if not night.replay_session(path, bayer, denoise, {f"video_{k}": v for k, v in opts.items()}):
+            return JSONResponse({"error": "un rejeu est déjà en cours"}, status_code=409)
+        return JSONResponse({"queued": sid, "denoise": denoise, "video": opts, "replay": True})
+    night.queue_video(path, bayer, denoise, opts)
     return JSONResponse({"queued": sid, "denoise": denoise, "video": opts})
 
 
@@ -575,8 +625,8 @@ async def session_replay(request: Request, sid: str) -> JSONResponse:
     except Exception:
         body = {}
     denoise = bool(body.get("denoise")) and _denoise_available()
-    if not night.replay_session(path, night.session_bayer(path, _camera_bayer(request)), denoise,
-                                night.video_opts(body)):
+    # options brutes de la page (video_fps…) : replay_session les valide lui-même
+    if not night.replay_session(path, night.session_bayer(path, _camera_bayer(request)), denoise, body):
         return JSONResponse({"error": "un rejeu est déjà en cours"}, status_code=409)
     return JSONResponse({"replay": sid, "denoise": denoise})
 

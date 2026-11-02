@@ -7,6 +7,10 @@ set -e
 cd "$(dirname "$0")"
 install -d -o radxa -g radxa /opt/minicam /photos /timelapse /var/lib/minicam
 cp -r opt/minicam/. /opt/minicam/
+# Hardware H.264 encoder of the A733 (night videos): Allwinner Cedarc 2.0 from
+# the Radxa repository (the 3.0 library cannot create the encoder); without it
+# the videos are encoded by x264.
+apt-get install -y libcedarc-dev-2.0.0-arm64 >/dev/null 2>&1 || echo "libcedarc 2.0 absente : vidéos en x264"
 # Halide preview rendering (libhalide19-dev); without it the preview uses numpy.
 if [ -d /usr/include/halide19 ]; then sh /opt/minicam/native/build.sh; fi
 chown -R radxa:radxa /opt/minicam
@@ -25,8 +29,11 @@ echo 4 > /sys/module/imx585_mipi/parameters/lanes 2>/dev/null || true
 install -m 644 system/imx678-mipi.conf /etc/modprobe.d/imx678-mipi.conf
 echo 4 > /sys/module/imx678_mipi/parameters/lanes 2>/dev/null || true
 install -m 644 system/90-minicam-led.rules /etc/udev/rules.d/90-minicam-led.rules
+install -m 644 system/99-cedar-venc.rules /etc/udev/rules.d/99-cedar-venc.rules
 udevadm control --reload
 udevadm trigger --action=add --subsystem-match=leds
+udevadm trigger --action=add --subsystem-match=dma_heap
+udevadm trigger --action=add --name-match=cedar_dev --name-match=cedar_dev_ve2 || true
 systemctl daemon-reload
 systemctl enable minicam-api.service
 systemctl restart minicam-api.service

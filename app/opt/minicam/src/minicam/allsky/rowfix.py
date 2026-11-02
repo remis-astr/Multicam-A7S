@@ -45,5 +45,14 @@ def correct(raw: np.ndarray, win: int = WIN) -> np.ndarray:
     return r - row_offsets(r, win)[:, None]
 
 
+def correct_u16(raw: np.ndarray, win: int = WIN) -> np.ndarray:
+    """Pose corrigée, ramenée en uint16 (pour un développement par tables :
+    JPEG des timelapses)."""
+    out = correct(raw, win)
+    np.rint(out, out=out)
+    np.clip(out, 0, 65535, out=out)
+    return out.astype(np.uint16)
+
+
 def wanted(instrument: str | None) -> bool:
     return bool(instrument) and any(s in instrument.upper() for s in BANDED_SENSORS)
