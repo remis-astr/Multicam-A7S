@@ -122,6 +122,8 @@ def _update_info(session_dir: Path, **kv) -> None:
         info = json.loads(f.read_text()) if f.exists() else {}
     except Exception:
         info = {}
+    if kv.get("video") in ("running", "done"):
+        info.pop("video_error", None)     # erreur d'une tentative précédente
     info.update(kv)
     f.write_text(json.dumps(info))
 
