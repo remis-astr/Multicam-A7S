@@ -55,7 +55,10 @@ def _mean_lum(camera, frame_data, raw: bool) -> float:
             coarse = flat[: len(flat) // 5 * 5].reshape(-1, 5)[:, :4]
             mean_lum = float(coarse.mean()) + 1e-6
     else:
-        mean_lum = float(np.mean(frame_data)) + 1e-6
+        # courbe asinh : l'image développée pose toujours le fond au même
+        # niveau ; on prend le fond mesuré, rendu comme en gamma
+        sky = camera.sky_lum()
+        mean_lum = (sky if sky is not None else float(np.mean(frame_data))) + 1e-6
     return mean_lum
 
 

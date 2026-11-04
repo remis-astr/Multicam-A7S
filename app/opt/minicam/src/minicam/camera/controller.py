@@ -138,6 +138,7 @@ class CameraController:
         if self.tone_curve not in TONE_CURVES:
             self.tone_curve = "gamma"
         self._sky: "np.ndarray | None" = None     # fond R, G, B (ADU, noir retiré)
+        self._sky_last: "np.ndarray | None" = None  # même mesure, dernière pose, non lissée
         self._sky_sigma: float | None = None      # bruit du fond (ADU, plan G)
         # Fenêtre du capteur (profile.zone) : décalage depuis la position
         # centrée du mode, pixels natifs de l'image, déplacé pendant le flux ;
@@ -683,7 +684,7 @@ class CameraController:
             raise ValueError(f"courbe inconnue : {curve}")
         with self._lock:
             self.tone_curve = curve
-            self._sky = self._sky_sigma = None
+            self._sky = self._sky_sigma = self._sky_last = None
             self._luts = None
         self._persist()
         log.info("Tone curve: %s", curve)
@@ -707,6 +708,7 @@ class CameraController:
         g = raw[dy::8, dx::4].astype(np.float32)
         d = g[:, 1:] - g[:, :-1]
         sigma = float(np.median(np.abs(d))) * 1.4826 / np.sqrt(2)
+        self._sky_last = sky
         a = SKY_EMA
         if self._sky is None:
             new_sky, new_sigma = sky, sigma
@@ -719,6 +721,23 @@ class CameraController:
             self._luts = None
         else:
             self._sky, self._sky_sigma = new_sky, new_sigma
+
+    def sky_lum(self) -> "float | None":
+        """Courbe asinh : fond du ciel de la dernière pose (médiane, non
+        lissée) rendu comme par la courbe gamma (balance des blancs, gamma 2,2,
+        contraste, luminosité ; moyenne R, G, B sur 8 bits). Sert au gain
+        automatique : en asinh, l'image développée pose toujours le fond au
+        même niveau et ne dit plus rien du gain. None en gamma."""
+        sky = self._sky_last
+        if self.tone_curve != "asinh" or sky is None:
+            return None
+        bits = self.raw_bits
+        black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
+        span = self.raw_white - black
+        g = np.array([self.wb_red, 1.0, self.wb_blue])
+        v = np.clip(sky / span * g, 0.0, 1.0) ** (1 / 2.2)
+        v = np.clip((v - 0.5) * self.contrast + 0.5 + self.brightness, 0.0, 1.0)
+        return float(v.mean()) * 255
 
     def set_wb(self, red: float, blue: float) -> None:
         with self._lock:
