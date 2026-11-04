@@ -270,7 +270,19 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
     1080p avec la lecture et l'écriture), traînées protégées des fantômes et
     accentuées ×1,3, rémanence « comète » en option ; puis vidéo MP4 par le
     moteur d'AllskyStudio (chargé sans interface), avec l'EMA en option. Les
-    séquences JPEG gardent le débruiteur DnCNN image par image (`dncnn.nb`).
+    séquences JPEG sont débruitées **à la lecture** par un DnCNN appris sur
+    les nuits JPEG de l'IMX678 (`npu/dncnn_jpeg.nb`, cible = débruiteur
+    temporel ; 1,65 s par pose 4K contre 2,4 s pour l'ancien DnCNN après rendu,
+    sans points de couleur ; couleur des grandes zones rendue) ; sans ce
+    fichier, ancien DnCNN image par image (`dncnn.nb`).
+  - **Date et heure** de chaque pose en bas à droite de la vidéo (option de
+    la page Timelapse, par défaut) : heure d'écriture de la pose d'origine,
+    heure locale de la carte, tous formats (JPEG, PNG, FITS), rejeux compris.
+  - **Courbe de capture asinh** (« Courbe » dans les réglages ; défaut
+    gamma 2,2) : point noir de chaque canal posé sur le fond du ciel mesuré à
+    chaque pose (lissé), piédestal 2 σ, `asinh` avec le fond à 0,15 ; même
+    coût que la table gamma, ciel neutre, plus d'étoiles. Le montage ne
+    réétire pas ces séances. Réglages conseillés : contraste 1, saturation ≈ 1,5.
   - **Bandes de lignes de l'IMX678** retirées avant le débruitage
     (`allsky/rowfix.py`, poses dont l'en-tête FITS dit `INSTRUME = IMX678`) :
     médiane de chaque ligne par couleur, moins sa médiane glissante verticale

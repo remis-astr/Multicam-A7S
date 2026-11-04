@@ -78,6 +78,13 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <input type="number" id="wb-blue-input" class="value-input" min="0.1" max="8" step="0.05" disabled>
         </div>
         <div class="field">
+          <label for="tone-curve-select">Courbe <span class="hint">nuit : étirement asinh</span></label>
+          <select id="tone-curve-select" class="value-input" disabled>
+            <option value="gamma">Gamma 2,2</option>
+            <option value="asinh">Étirement asinh (nuit)</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="contrast-input">Contraste <span class="hint">0 – 32</span></label>
           <input type="number" id="contrast-input" class="value-input" min="0" max="32" step="0.1" value="1.0" disabled>
         </div>
@@ -215,6 +222,13 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <select id="tl-video-codec" class="value-input">
             <option value="h264" selected>H.264 (compatible partout)</option>
             <option value="h265">H.265 10 bits (meilleurs dégradés)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tl-video-stamp" title="Date et heure de chaque pose (heure d'écriture du fichier), en bas à droite de la vidéo.">Date et heure</label>
+          <select id="tl-video-stamp" class="value-input">
+            <option value="1" selected>Affichées</option>
+            <option value="0">Non</option>
           </select>
         </div>
         <div class="field">

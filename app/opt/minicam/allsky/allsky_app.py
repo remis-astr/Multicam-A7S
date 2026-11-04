@@ -188,6 +188,8 @@ class _AsyncWriter:
                  codec: str = "h264", crf: int = 18, max_pending: int = 4,
                  orient: str = "none"):
         self.orient = orient
+        self.labels: "list | None" = None   # texte incrusté par image (date/heure), dans l'ordre
+        self._n_written = 0
         w, h = _orient_size(int(size[0]), int(size[1]), orient)
         self.size = (w - w % 2, h - h % 2)
         self.path = path
@@ -289,6 +291,12 @@ class _AsyncWriter:
             frame = frame.astype(np.uint16) * np.uint16(257)
         elif self.bits == 8 and frame.dtype == np.uint16:
             frame = (frame >> 8).astype(np.uint8)
+        if self.labels is not None:
+            k = self._n_written
+            if k < len(self.labels) and self.labels[k]:
+                frame = np.array(frame, copy=True)
+                _draw_stamp(frame, self.labels[k])
+        self._n_written += 1
         if self._proc is None:
             self._w.write(np.ascontiguousarray(frame))
             return
@@ -894,6 +902,8 @@ def process_video(params: dict,
                          for i in range(total_frames)]
         else:
             load_args = [([paths[i]], first_img, cfg) for i in range(total_frames)]
+        if params.get("timestamp"):
+            writer.labels = [_frame_time_label(a[0][-1]) for a in load_args]
 
         strips = w * h >= _STRIP_MIN_PX and _strips_ok(params["render"])
 
@@ -2673,6 +2683,36 @@ class _FrameRenderer:
             out += np.float32(0.5 + b / 255.0)
         np.clip(out, 0.0, 1.0, out=out)
         return out
+
+
+def _draw_stamp(img: np.ndarray, text: str) -> None:
+    """Date/heure en bas à droite (blanc ombré, taille proportionnelle à la
+    hauteur ; uint8 ou uint16)."""
+    h, w = img.shape[:2]
+    scale = max(0.45, h / 1080.0 * 0.9)
+    thick = max(1, int(round(scale * 2)))
+    (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+    org = (w - tw - int(20 * scale), h - int(20 * scale))
+    top = 65535 if img.dtype == np.uint16 else 255
+    shadow = (org[0] + thick, org[1] + thick)
+    cv2.putText(img, text, shadow, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 1, cv2.LINE_AA)
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (int(top * 0.92),) * 3, thick, cv2.LINE_AA)
+
+
+def _frame_time_label(path: str) -> str:
+    """Heure locale d'écriture de la pose d'origine : liens suivis, copies
+    débruitées (.denoised/) ramenées au fichier de la séance."""
+    import datetime as _dt
+    real = os.path.realpath(path)
+    d = os.path.dirname(real)
+    if os.path.basename(d).startswith(".") and os.path.basename(d) != ".frames":
+        orig = os.path.join(os.path.dirname(d), os.path.basename(real))
+        if os.path.exists(orig):
+            real = orig
+    try:
+        return _dt.datetime.fromtimestamp(os.stat(real).st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+    except OSError:
+        return ""
 
 
 def _draw_counter(img_u8: np.ndarray, text: str) -> None:

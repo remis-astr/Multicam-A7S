@@ -20,6 +20,22 @@ from minicam.camera.v4l2cam import (V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L
 
 log = logging.getLogger(__name__)
 
+TONE_CURVES = ("gamma", "asinh")
+SKY_LEVEL = 0.15     # courbe asinh : niveau du fond du ciel dans l'image (0..1)
+SKY_EMA = 0.15       # lissage du fond et du bruit mesurés d'une pose à l'autre
+
+
+def _asinh_k(ped: float, level: float) -> float:
+    """k tel que asinh(k·ped) / asinh(k) = level (fond posé à `level`)."""
+    lo, hi = 1e-1, 1e8
+    for _ in range(60):
+        mid = (lo * hi) ** 0.5
+        if np.arcsinh(mid * ped) / np.arcsinh(mid) < level:
+            lo = mid
+        else:
+            hi = mid
+    return (lo * hi) ** 0.5
+
 # Cubie A7S : capture V4L2 directe (VIN Allwinner), sans libcamera ni ISP.
 # Même interface publique que la version picamera2 de Multicam ; le RAW est
 # livré en uint16 non empaqueté (0..2**bits-1), et le flux couleur "main" est
@@ -113,6 +129,16 @@ class CameraController:
         self.saturation: float = float(state.get("saturation", 1.0))
         self.brightness: float = float(state.get("brightness", 0.0))
         self.noise_reduction: int = int(state.get("noise_reduction", 1))
+        # Courbe de la table RAW -> 8 bits : "gamma" (2,2, historique) ou
+        # "asinh" (étirement de nuit : noir de chaque canal posé sur le fond
+        # du ciel, mesuré à chaque pose et lissé, fond posé à SKY_LEVEL ;
+        # même coût, une table par canal). Les JPEG/PNG d'une nuit en
+        # « asinh » sont déjà étirés : le montage ne les réétire pas.
+        self.tone_curve: str = state.get("tone_curve", "gamma")
+        if self.tone_curve not in TONE_CURVES:
+            self.tone_curve = "gamma"
+        self._sky: "np.ndarray | None" = None     # fond R, G, B (ADU, noir retiré)
+        self._sky_sigma: float | None = None      # bruit du fond (ADU, plan G)
         # Fenêtre du capteur (profile.zone) : décalage depuis la position
         # centrée du mode, pixels natifs de l'image, déplacé pendant le flux ;
         # taille du mode "zone" (fenêtre libre).
@@ -652,6 +678,48 @@ class CameraController:
         log.info("ISP controls: contrast=%.1f sharpness=%.1f saturation=%.1f brightness=%.2f NR=%d",
                  self.contrast, self.sharpness, self.saturation, self.brightness, self.noise_reduction)
 
+    def set_tone_curve(self, curve: str) -> None:
+        if curve not in TONE_CURVES:
+            raise ValueError(f"courbe inconnue : {curve}")
+        with self._lock:
+            self.tone_curve = curve
+            self._sky = self._sky_sigma = None
+            self._luts = None
+        self._persist()
+        log.info("Tone curve: %s", curve)
+
+    def _measure_sky(self, raw: np.ndarray) -> None:
+        """Courbe asinh : fond de chaque canal (médiane, 1 pixel sur 8) et
+        bruit (écart de pixels voisins de même couleur, plan G), lissés
+        d'une pose à l'autre ; tables refaites si le fond bouge de plus de
+        0,1 σ ou le bruit de plus de 2 %."""
+        bits = self.raw_bits
+        black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
+        pattern = self.bayer_pattern
+        med = {}
+        for dy in (0, 1):
+            for dx in (0, 1):
+                c = pattern[dy * 2 + dx]
+                med.setdefault(c, []).append(float(np.median(raw[dy::8, dx::8])) - black)
+        sky = np.array([np.mean(med["R"]), np.mean(med["G"]), np.mean(med["B"])])
+        gi = pattern.index("G")
+        dy, dx = gi // 2, gi % 2
+        g = raw[dy::8, dx::4].astype(np.float32)
+        d = g[:, 1:] - g[:, :-1]
+        sigma = float(np.median(np.abs(d))) * 1.4826 / np.sqrt(2)
+        a = SKY_EMA
+        if self._sky is None:
+            new_sky, new_sigma = sky, sigma
+        else:
+            new_sky = (1 - a) * self._sky + a * sky
+            new_sigma = (1 - a) * self._sky_sigma + a * sigma
+        if (self._sky is None or np.max(np.abs(new_sky - self._sky)) > 0.1 * max(new_sigma, 1e-3)
+                or abs(new_sigma / max(self._sky_sigma, 1e-6) - 1) > 0.02):
+            self._sky, self._sky_sigma = new_sky, new_sigma
+            self._luts = None
+        else:
+            self._sky, self._sky_sigma = new_sky, new_sigma
+
     def set_wb(self, red: float, blue: float) -> None:
         with self._lock:
             self.wb_red = max(0.1, min(8.0, red))
@@ -751,6 +819,8 @@ class CameraController:
         if fix_rows:
             from minicam.allsky import rowfix
             raw = rowfix.correct_u16(raw)
+            # une correction positive sur un pixel saturé dépasserait la table
+            np.minimum(raw, (1 << self.raw_bits) - 1, out=raw)
         return self._develop(raw)
 
     def capture_preview(self) -> Any:
@@ -800,12 +870,29 @@ class CameraController:
         x = np.arange(2 ** bits, dtype=np.float32)
         lin = np.clip((x - black) / (self.raw_white - black), 0.0, None)
 
-        def lut(gain: float) -> np.ndarray:
-            v = np.clip(lin * gain, 0.0, 1.0) ** (1 / 2.2)
+        def finish(v: np.ndarray) -> np.ndarray:
             v = (v - 0.5) * self.contrast + 0.5 + self.brightness
             return (np.clip(v, 0.0, 1.0) * 255 + 0.5).astype(np.uint8)
 
-        luts = (lut(self.wb_red), lut(1.0), lut(self.wb_blue))
+        if self.tone_curve == "asinh" and self._sky is not None:
+            # x = signal au-dessus du fond du canal (balance des blancs
+            # appliquée) + piédestal de 2 σ : ciel neutre, bruit non écrêté
+            span = self.raw_white - black
+            sig = max(self._sky_sigma / span, 1e-6)
+            ped = 2 * sig
+            k = _asinh_k(ped, SKY_LEVEL)
+            ak = float(np.arcsinh(k))
+
+            def lut(gain: float, sky: float) -> np.ndarray:
+                x = np.clip(lin * gain - sky / span * gain + ped, 0.0, None)
+                return finish(np.minimum(np.arcsinh(k * x) / ak, 1.0))
+
+            luts = (lut(self.wb_red, self._sky[0]), lut(1.0, self._sky[1]), lut(self.wb_blue, self._sky[2]))
+        else:
+            def lut(gain: float) -> np.ndarray:
+                return finish(np.clip(lin * gain, 0.0, 1.0) ** (1 / 2.2))
+
+            luts = (lut(self.wb_red), lut(1.0), lut(self.wb_blue))
         self._luts = luts
         return luts
 
@@ -813,6 +900,8 @@ class CameraController:
         """RAW uint16 -> BGR uint8 (h, w, 3), comme le flux "main" de l'ISP."""
         if self.wb_auto:
             self._auto_wb(raw)
+        if self.tone_curve == "asinh":
+            self._measure_sky(raw)
         lut_r, lut_g, lut_b = self._lut_set()
         pattern = self.bayer_pattern
         out = np.empty(raw.shape, dtype=np.uint8)
@@ -830,6 +919,8 @@ class CameraController:
         global _develop_half_run, _develop_loaded
         if self.wb_auto:
             self._auto_wb(raw)
+        if self.tone_curve == "asinh":
+            self._measure_sky(raw)
         lut_r, lut_g, lut_b = self._lut_set()
         if not _develop_loaded:
             _develop_half_run, _develop_loaded = _load_develop(), True
@@ -895,6 +986,7 @@ class CameraController:
             "saturation": self.saturation,
             "brightness": self.brightness,
             "noise_reduction": self.noise_reduction,
+            "tone_curve": self.tone_curve,
             "open": self._cam is not None,
         }
 
@@ -912,6 +1004,7 @@ class CameraController:
             "saturation": self.saturation,
             "brightness": self.brightness,
             "noise_reduction": self.noise_reduction,
+            "tone_curve": self.tone_curve,
             "crop_offset": list(self.crop_offset),
             "zone_size": list(self.zone_size),
             "hdr": self.hdr,

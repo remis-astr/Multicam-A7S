@@ -40,6 +40,10 @@ STREAK_MODEL = Path(__file__).resolve().parents[3] / "npu" / "streaknet.nb"
 # même réseau, entrée 1088×1920 : poses 4K (demi-résolution) en une passe
 STREAK_MODEL_4K = Path(__file__).resolve().parents[3] / "npu" / "streaknet_1088.nb"
 TDENOISE_MODEL = Path(__file__).resolve().parents[3] / "npu" / "tdenoise.nb"
+# DnCNN appris sur les JPEG développés à la capture (npu/denoise/train_jpeg.py) :
+# s'il est installé, les nuits JPEG/PNG sont débruitées à la lecture (avant
+# détection et rendu) au lieu de l'être après le rendu par dncnn.nb
+JPEG_MODEL = Path(__file__).resolve().parents[3] / "npu" / "dncnn_jpeg.nb"
 STREAK_ACCENT = 1.3     # traînées légèrement accentuées dans la vidéo débruitée
 # vidéo : cadence, qualité (CRF de x264/x265) et codec choisis dans la page Timelapse
 VIDEO_CODECS = {"h264": "H.264 (compatible partout)", "h265": "H.265 10 bits (meilleure qualité)"}
@@ -71,9 +75,14 @@ def video_opts(d: dict | None) -> dict:
         rem = 0.0
     rem = round(min(max(rem, 0.0), 0.98), 3)
     codec = d.get("video_codec", "h264")
+    try:
+        stamp = bool(int(d.get("video_stamp", 1)))
+    except (TypeError, ValueError):
+        stamp = True
     return {"fps": fps if fps in VIDEO_FPS else 25, "crf": min(max(crf, 10), 35),
             "codec": codec if codec in VIDEO_CODECS else "h264",
-            "ema": 1.0 if rem > 0 else round(min(max(ema, 0.05), 1.0), 3), "rem": rem}
+            "ema": 1.0 if rem > 0 else round(min(max(ema, 0.05), 1.0), 3), "rem": rem,
+            "stamp": stamp}
 SETTINGS = Path("/var/lib/minicam/allsky_settings.json")
 # mode « événements seulement » : seules sont écrites les poses autour d'une
 # détection d'un type choisi (EVENT_CONTEXT avant et après) et une pose de
@@ -418,6 +427,7 @@ def _video_worker() -> None:
         session_dir, bayer, denoise, opts = _jobs.get()
         t0 = time.monotonic()
         model = None
+        in_model = None
         tmp = None
         try:
             if _app is None:
@@ -432,7 +442,18 @@ def _video_worker() -> None:
             settings["video_codec"] = VIDEO_CODECS[opts["codec"]]
             settings["use_ema"] = opts["ema"] < 1.0
             settings["alpha"] = opts["ema"]
+            # date et heure de chaque pose en bas à droite (heure d'écriture du fichier)
+            settings["timestamp"] = opts.get("stamp", True)
             _update_info(session_dir, video="running")
+            try:
+                sinfo = json.loads((session_dir / "session_info.json").read_text())
+            except Exception:
+                sinfo = {}
+            if sinfo.get("tone_curve", "gamma") != "gamma":
+                # JPEG/PNG déjà étirés à la capture : pas de second étirement
+                # (ni saturation supplémentaire)
+                settings["r_stretch"] = "Aucun (linéaire)"
+                settings["r_saturation"] = 1.0
             src = engine.frames_dir(str(session_dir))
             fits_files = sorted(session_dir.glob("[0-9]*.fits"))
             tdenoise = denoise and npu_model_available(TDENOISE_MODEL)
@@ -457,6 +478,9 @@ def _video_worker() -> None:
                     if tmodel is not None:
                         tmodel.close()
                 src = str(tmp)
+            elif denoise and not fits_files and npu_model_available(JPEG_MODEL):
+                from minicam.allsky.npu import NbgModel
+                in_model = NbgModel(str(JPEG_MODEL))
             elif denoise and npu_model_available():
                 from minicam.allsky.npu import NbgModel
                 model = NbgModel(str(NPU_MODEL))
@@ -467,7 +491,7 @@ def _video_worker() -> None:
             out = session_dir / "timelapse.mp4"
             # fichier temporaire : un montage interrompu ne détruit pas la vidéo précédente
             part = session_dir / "timelapse.part.mp4"
-            engine.night_video(_app, src, str(part), settings, denoise=model)
+            engine.night_video(_app, src, str(part), settings, denoise=model, denoise_input=in_model)
             os.replace(part, out)
             _update_info(session_dir, video="done", video_s=round(time.monotonic() - t0, 1))
             log.info("[allsky] %s : vidéo en %.0f s", out, time.monotonic() - t0)
@@ -477,5 +501,7 @@ def _video_worker() -> None:
         finally:
             if model is not None:
                 model.close()
+            if in_model is not None:
+                in_model.close()
             if tmp is not None:
                 shutil.rmtree(tmp, ignore_errors=True)

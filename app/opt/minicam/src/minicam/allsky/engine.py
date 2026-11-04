@@ -122,6 +122,7 @@ def params_from_settings(app, settings: dict | None = None) -> dict:
             converge=s["r_converge"], contrast=s["r_contrast"], brightness=s["r_brightness"],
         ),
         hot_pixels=s["hot_pixels"],
+        timestamp=bool(s.get("timestamp", False)),
         video_codec=app._CODECS.get(s["video_codec"], "h264"),
         video_crf=s["video_crf"],
         video_max_width=0 if max_w == "Native" else int(max_w),
@@ -180,13 +181,64 @@ def frames_dir(session_dir: str) -> str:
     return d
 
 
+def _with_input_denoise(app, model, fn):
+    """Exécute fn() avec app._load_linear débruitant les JPEG/PNG lus (image
+    8 bits telle qu'enregistrée, avant points chauds et réduction). Les
+    lectures se font dans plusieurs fils : le NPU est pris sous verrou."""
+    import os
+    import threading
+
+    import cv2
+    import numpy as np
+
+    from minicam.allsky.npu import denoise_residual
+
+    original = app._load_linear
+    lock = threading.Lock()
+
+    def load(path, cfg):
+        if os.path.splitext(path)[1].lower() in (".fit", ".fits"):
+            return original(path, cfg)
+        img = cv2.imread(path)
+        if img is None:
+            return None
+        with lock:
+            res = denoise_residual(model, img)
+        # le modèle retire aussi la couleur à grande échelle (premier plan
+        # éclairé, lueurs) : on rend la part de chrominance du résidu lissée
+        # (σ 12 px, au quart de la résolution), sans le bruit de couleur fin
+        h, w = img.shape[:2]
+        r4 = cv2.resize(res, (w // 4, h // 4), interpolation=cv2.INTER_AREA)
+        r4 -= (r4 @ np.array([0.114, 0.587, 0.299], np.float32))[..., None]
+        r4 = cv2.GaussianBlur(r4, (0, 0), 3.0)
+        res -= cv2.resize(r4, (w, h), interpolation=cv2.INTER_LINEAR)
+        frame = img.astype(np.float32)
+        frame -= res * np.float32(255.0)
+        np.clip(frame, 0.0, 255.0, out=frame)
+        if cfg.get("hot"):
+            frame = app._remove_hot_pixels(frame)
+        return app._resize_to_width(frame, cfg.get("max_width", 0))
+
+    app._load_linear = load
+    try:
+        return fn()
+    finally:
+        app._load_linear = original
+
+
 def night_video(app, src_dir: str, out_path: str, settings: dict | None = None,
-                progress=None, denoise=None) -> str:
+                progress=None, denoise=None, denoise_input=None) -> str:
     """Timelapse MP4 d'un dossier d'images (FITS RAW ou JPEG/PNG). `denoise` :
     modèle NPU (minicam.allsky.npu.NbgModel) appliqué à chaque image rendue
-    (étirée, avant encodage), en soustrayant le bruit estimé en float."""
+    (étirée, avant encodage), en soustrayant le bruit estimé en float.
+    `denoise_input` : modèle appliqué à la lecture de chaque JPEG/PNG, avant
+    la détection et le rendu (DnCNN appris sur le domaine du JPEG développé à
+    la capture, npu/denoise/train_jpeg.py) ; les FITS ne sont pas touchés."""
     p = params_from_settings(app, settings)
     p.update(src_dir=src_dir, out_path=out_path)
+    if denoise_input is not None:
+        return _with_input_denoise(app, denoise_input,
+                                   lambda: night_video(app, src_dir, out_path, settings, progress, denoise))
     if denoise is None:
         return run(app.process_video, p, progress)
     from minicam.allsky.npu import denoise_residual

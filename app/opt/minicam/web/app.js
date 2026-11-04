@@ -14,6 +14,7 @@ const elWbBlueInput      = document.getElementById('wb-blue-input');
 const elContrastInput    = document.getElementById('contrast-input');
 const elSharpnessInput   = document.getElementById('sharpness-input');
 const elSaturationInput  = document.getElementById('saturation-input');
+const elToneCurveSelect  = document.getElementById('tone-curve-select');
 const elBrightnessInput  = document.getElementById('brightness-input');
 const elWbAutoInput      = document.getElementById('wb-auto-input');
 const elResSelect        = document.getElementById('res-select');
@@ -32,6 +33,7 @@ function setControls(enabled) {
   elContrastInput.disabled   = !enabled;
   elSharpnessInput.disabled  = !enabled;
   elSaturationInput.disabled = !enabled;
+  elToneCurveSelect.disabled = !enabled;
   elBrightnessInput.disabled = !enabled;
   elResSelect.disabled       = !enabled;
   if (document.getElementById('btn-tl-start'))
@@ -123,6 +125,7 @@ function connect() {
       if (msg.sharpness !== undefined)      elSharpnessInput.value  = parseFloat(msg.sharpness).toFixed(1);
       if (msg.saturation !== undefined)     elSaturationInput.value = parseFloat(msg.saturation).toFixed(1);
       if (msg.brightness !== undefined)     elBrightnessInput.value = parseFloat(msg.brightness).toFixed(2);
+      if (msg.tone_curve !== undefined)     elToneCurveSelect.value = msg.tone_curve;
     }
 
     if (msg.cmd === 'error')        setStatus('Erreur : ' + msg.detail);
@@ -219,6 +222,7 @@ attachValueInput(elContrastInput,   0,  32, () => sendIsp());
 attachValueInput(elSharpnessInput,  0,  16, () => sendIsp());
 attachValueInput(elSaturationInput, 0,  32, () => sendIsp());
 attachValueInput(elBrightnessInput, -1,  1, () => sendIsp());
+elToneCurveSelect.addEventListener('change', () => send({ cmd: 'set_tone_curve', value: elToneCurveSelect.value }));
 
 elResSelect.addEventListener('change', () => {
   send({ cmd: 'set_mode', value: elResSelect.value });
@@ -750,7 +754,7 @@ fetch('/allsky/capabilities').then(r => r.json()).then(c => {
 
 // Options vidéo : mémorisées, envoyées au départ, à « Refaire la vidéo » et à « Rejouer »
 const _VIDEO_OPTS = [['tl-video-fps', 'video_fps'], ['tl-video-crf', 'video_crf'], ['tl-video-codec', 'video_codec'],
-                     ['tl-video-trail', 'trail']];
+                     ['tl-video-trail', 'trail'], ['tl-video-stamp', 'video_stamp']];
 for (const [id] of _VIDEO_OPTS) {
   const el = document.getElementById(id);
   try { const v = localStorage.getItem(id); if (v !== null) el.value = v; } catch {}
@@ -862,6 +866,7 @@ function _tlSetRunning(running) {
   elContrastInput.disabled   = running;
   elSharpnessInput.disabled  = running;
   elSaturationInput.disabled = running;
+  elToneCurveSelect.disabled = running;
   elBrightnessInput.disabled = running;
   if (running) {
     elTlPreviewBox.classList.remove('hidden');
