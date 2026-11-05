@@ -413,6 +413,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     # JPEG/PNG déjà étirés à la capture (courbe asinh) : pas de réétirement au montage
     if mode != "raw_fits" and camera.tone_curve != "gamma":
         session_info["tone_curve"] = camera.tone_curve
+        session_info["sky_level"] = camera.sky_level
     (session_dir / "session_info.json").write_text(json.dumps(session_info))
 
     # Allsky : traînées pendant la séquence, vidéo MP4 à la fin (options de la page)

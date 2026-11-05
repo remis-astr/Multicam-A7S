@@ -21,7 +21,8 @@ from minicam.camera.v4l2cam import (V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L
 log = logging.getLogger(__name__)
 
 TONE_CURVES = ("gamma", "asinh")
-SKY_LEVEL = 0.15     # courbe asinh : niveau du fond du ciel dans l'image (0..1)
+SKY_LEVEL = 0.15     # courbe asinh : niveau du fond du ciel dans l'image (0..1), par défaut
+SKY_LEVEL_RANGE = (0.05, 0.30)   # bornes du réglage « Fond »
 SKY_EMA = 0.15       # lissage du fond et du bruit mesurés d'une pose à l'autre
 
 
@@ -137,6 +138,7 @@ class CameraController:
         self.tone_curve: str = state.get("tone_curve", "gamma")
         if self.tone_curve not in TONE_CURVES:
             self.tone_curve = "gamma"
+        self.sky_level: float = min(SKY_LEVEL_RANGE[1], max(SKY_LEVEL_RANGE[0], float(state.get("sky_level", SKY_LEVEL))))
         self._sky: "np.ndarray | None" = None     # fond R, G, B (ADU, noir retiré)
         self._sky_last: "np.ndarray | None" = None  # même mesure, dernière pose, non lissée
         self._sky_sigma: float | None = None      # bruit du fond (ADU, plan G)
@@ -689,6 +691,14 @@ class CameraController:
         self._persist()
         log.info("Tone curve: %s", curve)
 
+    def set_sky_level(self, level: float) -> None:
+        """Courbe asinh : niveau du fond du ciel dans l'image (réglage « Fond »)."""
+        with self._lock:
+            self.sky_level = min(SKY_LEVEL_RANGE[1], max(SKY_LEVEL_RANGE[0], float(level)))
+            self._luts = None
+        self._persist()
+        log.info("Sky level: %.2f", self.sky_level)
+
     def _measure_sky(self, raw: np.ndarray) -> None:
         """Courbe asinh : fond de chaque canal (médiane, 1 pixel sur 8) et
         bruit (écart de pixels voisins de même couleur, plan G), lissés
@@ -899,7 +909,7 @@ class CameraController:
             span = self.raw_white - black
             sig = max(self._sky_sigma / span, 1e-6)
             ped = 2 * sig
-            k = _asinh_k(ped, SKY_LEVEL)
+            k = _asinh_k(ped, self.sky_level)
             ak = float(np.arcsinh(k))
 
             def lut(gain: float, sky: float) -> np.ndarray:
@@ -1006,6 +1016,7 @@ class CameraController:
             "brightness": self.brightness,
             "noise_reduction": self.noise_reduction,
             "tone_curve": self.tone_curve,
+            "sky_level": self.sky_level,
             "open": self._cam is not None,
         }
 
@@ -1024,6 +1035,7 @@ class CameraController:
             "brightness": self.brightness,
             "noise_reduction": self.noise_reduction,
             "tone_curve": self.tone_curve,
+            "sky_level": self.sky_level,
             "crop_offset": list(self.crop_offset),
             "zone_size": list(self.zone_size),
             "hdr": self.hdr,

@@ -283,6 +283,7 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
     chaque pose (lissé), piédestal 2 σ, `asinh` avec le fond à 0,15 ; même
     coût que la table gamma, ciel neutre, plus d'étoiles. Le montage ne
     réétire pas ces séances. Réglages conseillés : contraste 1, saturation ≈ 1,5.
+    Curseur « Fond » (5–30 %, défaut 15 %) : niveau du ciel et force de l'étirement.
     En asinh, le gain automatique (et « Mesurer ») prend le fond du ciel de la
     dernière pose rendu comme en gamma : même échelle de « Luminosité cible ».
   - **Bandes de lignes de l'IMX678** retirées avant le débruitage
