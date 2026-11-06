@@ -123,6 +123,7 @@ def params_from_settings(app, settings: dict | None = None) -> dict:
         ),
         hot_pixels=s["hot_pixels"],
         timestamp=bool(s.get("timestamp", False)),
+        slow_repeats=s.get("slow_repeats"),
         video_codec=app._CODECS.get(s["video_codec"], "h264"),
         video_crf=s["video_crf"],
         video_max_width=0 if max_w == "Native" else int(max_w),

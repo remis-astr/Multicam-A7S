@@ -242,6 +242,13 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           </select>
         </div>
         <div class="field">
+          <label for="tl-video-slow" title="Ralentit le montage autour des météores détectés (×4 sur quelques poses, pose du météore tenue 1 s ; 10 événements au plus, les plus brillants ; une traînée prolongée sur les poses voisines est écartée). Le classement n'est pas infaillible : un avion peut déclencher le ralenti. Sert aussi à « Refaire la vidéo ».">Ralenti météores</label>
+          <select id="tl-video-slow" class="value-input">
+            <option value="0" selected>Non</option>
+            <option value="1">Oui</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="tl-video-trail" title="Sillage des objets qui bougent au montage. EMA : chaque image garde une part des précédentes (fond plus lisse, objets rapides plus pâles). Rémanence (séquences FITS) : ce qui dépasse nettement le fond laisse une traînée qui s'efface, l'image courante reste à pleine luminosité (effet comète), le fond n'est pas touché.">Traînée</label>
           <select id="tl-video-trail" class="value-input">
             <option value="none" selected>Aucune</option>

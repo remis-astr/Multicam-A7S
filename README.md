@@ -76,6 +76,7 @@ carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique 
 | Rejouer une session enregistrée (traînées + vidéo), réglages vidéo (cadence, qualité, codec, traînée EMA ou rémanence) | Oui (galerie et page Timelapse) |
 | Objets fixes (arbre, toit) : carte de fréquentation automatique et zone d'exclusion dessinée | Oui (30/10) ; nuit près d'un arbre : −95 % de fausses traînées sans la zone, vraies traînées gardées |
 | Enregistrer seulement les événements (poses autour d'une traînée, choix avions / météores / satellites) | Oui (30/10) ; ±5 poses et une pose de fond par minute ; essai de nuit à faire |
+| Ralenti automatique au montage autour des météores détectés (traînées prolongées sur les poses voisines écartées) | Oui (06/11) ; option « Ralenti météores », pas encore validée sur un vrai météore |
 | Présélection Lucky Stack sur la carte | Oui, toutes les images analysées (60 / 112 / 125 i/s) |
 | Enregistrement SER sur la carte (8 ou 16 bits, ROI) | Oui, tampon RAM vidé vers la SD (~72 Mo/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |

@@ -174,6 +174,12 @@ if not _VAAPI_DEV:
     del _CODECS["H.264 GPU (rapide, peu de RAM)"]
 
 
+def _frame_number(path: str) -> "int | None":
+    """Numéro d'une pose d'après son nom (00000123.fits -> 123), sinon None."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return int(stem) if stem.isdigit() else None
+
+
 class _AsyncWriter:
     """
     Video writer whose encoding runs on its own thread, overlapped with the
@@ -189,6 +195,7 @@ class _AsyncWriter:
                  orient: str = "none"):
         self.orient = orient
         self.labels: "list | None" = None   # texte incrusté par image (date/heure), dans l'ordre
+        self.repeats: "list | None" = None  # nombre d'écritures de chaque image (ralenti), dans l'ordre
         self._n_written = 0
         w, h = _orient_size(int(size[0]), int(size[1]), orient)
         self.size = (w - w % 2, h - h % 2)
@@ -296,19 +303,27 @@ class _AsyncWriter:
             if k < len(self.labels) and self.labels[k]:
                 frame = np.array(frame, copy=True)
                 _draw_stamp(frame, self.labels[k])
+        k = self._n_written
+        count = self.repeats[k] if self.repeats is not None and k < len(self.repeats) else 1
         self._n_written += 1
         if self._proc is None:
-            self._w.write(np.ascontiguousarray(frame))
+            data = np.ascontiguousarray(frame)
+            for _ in range(count):
+                self._w.write(data)
             return
         if self._venc is not None:
             try:
-                self._venc.stdin.write(memoryview(_HW_H264.nv12(frame)))
+                data = memoryview(_HW_H264.nv12(frame))
+                for _ in range(count):
+                    self._venc.stdin.write(data)
             except (BrokenPipeError, OSError):
                 self._venc.wait()
                 raise RuntimeError("L'encodeur matériel s'est arrêté :\n" + self._ffmpeg_log())
             return
         try:
-            self._proc.stdin.write(memoryview(np.ascontiguousarray(frame)))
+            data = memoryview(np.ascontiguousarray(frame))
+            for _ in range(count):
+                self._proc.stdin.write(data)
         except (BrokenPipeError, OSError):
             self._proc.wait()
             raise RuntimeError("L'encodeur ffmpeg s'est arrêté :\n" + self._ffmpeg_log())
@@ -904,6 +919,9 @@ def process_video(params: dict,
             load_args = [([paths[i]], first_img, cfg) for i in range(total_frames)]
         if params.get("timestamp"):
             writer.labels = [_frame_time_label(a[0][-1]) for a in load_args]
+        if params.get("slow_repeats"):
+            # ralenti : {numéro de fichier : nombre d'écritures}
+            writer.repeats = [params["slow_repeats"].get(_frame_number(a[0][-1]), 1) for a in load_args]
 
         strips = w * h >= _STRIP_MIN_PX and _strips_ok(params["render"])
 

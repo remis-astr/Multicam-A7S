@@ -785,7 +785,7 @@ fetch('/allsky/capabilities').then(r => r.json()).then(c => {
 
 // Options vidéo : mémorisées, envoyées au départ, à « Refaire la vidéo » et à « Rejouer »
 const _VIDEO_OPTS = [['tl-video-fps', 'video_fps'], ['tl-video-crf', 'video_crf'], ['tl-video-codec', 'video_codec'],
-                     ['tl-video-trail', 'trail'], ['tl-video-stamp', 'video_stamp']];
+                     ['tl-video-trail', 'trail'], ['tl-video-stamp', 'video_stamp'], ['tl-video-slow', 'video_slow']];
 for (const [id] of _VIDEO_OPTS) {
   const el = document.getElementById(id);
   try { const v = localStorage.getItem(id); if (v !== null) el.value = v; } catch {}

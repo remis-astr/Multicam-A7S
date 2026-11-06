@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -29,7 +30,7 @@ import cv2
 import numpy as np
 
 from minicam.allsky import engine, rowfix
-from minicam.allsky.streaks import StreakDetector
+from minicam.allsky.streaks import StreakDetector, continues_from
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +49,63 @@ STREAK_ACCENT = 1.3     # traînées légèrement accentuées dans la vidéo dé
 # vidéo : cadence, qualité (CRF de x264/x265) et codec choisis dans la page Timelapse
 VIDEO_CODECS = {"h264": "H.264 (compatible partout)", "h265": "H.265 10 bits (meilleure qualité)"}
 VIDEO_FPS = (12, 15, 24, 25, 30, 50, 60)
+# ralenti du montage autour des météores : ×SLOW_FACTOR à SLOW_FLAT poses ou
+# moins, retour progressif à la vitesse normale à SLOW_SPAN poses ; la pose du
+# météore reste SLOW_HOLD_S à l'écran. Au plus SLOW_MAX_EVENTS, les plus
+# brillants d'abord, pour qu'une nuit de fausses détections reste regardable.
+# Un météore dure moins de METEOR_MAX_S : prolongé sur plus de poses que ça
+# n'en couvre, c'est un avion ou un satellite.
+SLOW_FACTOR = 4
+SLOW_FLAT = 2
+SLOW_SPAN = 5
+SLOW_HOLD_S = 1.0
+METEOR_MAX_S = 1.0
+SLOW_MAX_EVENTS = 10
+SLOW_MIN_BRIGHTNESS = 40.0
+
+
+def _half_res(s: dict) -> tuple:
+    """Segment de streaks.json (pleine résolution) à l'échelle de la détection."""
+    return (s["x1"] / 2, s["y1"] / 2, s["x2"] / 2, s["y2"] / 2)
+
+
+def _poses_seen(s: dict, by_frame: dict[int, list[tuple]]) -> int:
+    """Nombre de poses de suite où la traînée s se prolonge sur la même droite."""
+    n = 1
+    for step in (1, -1):
+        seg, f = _half_res(s), s["frame"]
+        while True:
+            nxt = next((w for w in by_frame.get(f + step, ()) if continues_from(seg, w)), None)
+            if nxt is None:
+                break
+            seg, f, n = nxt, f + step, n + 1
+    return n
+
+
+def slow_repeats(streaks: list[dict], fps: int, exposure_s: float = 1.0) -> dict[int, int]:
+    """Ralenti d'après streaks.json : {numéro de fichier : nombre d'écritures}.
+    Une détection à moins de SLOW_SPAN poses d'un événement retenu en fait partie."""
+    by_frame: dict[int, list[tuple]] = {}
+    for s in streaks:
+        by_frame.setdefault(s["frame"], []).append(_half_res(s))
+    max_poses = math.ceil(METEOR_MAX_S / max(exposure_s, 0.01))
+    found = sorted((s for s in streaks if s.get("kind") == "météore"
+                    and s.get("brightness", 0) >= SLOW_MIN_BRIGHTNESS
+                    and _poses_seen(s, by_frame) <= max_poses),
+                   key=lambda s: s["brightness"], reverse=True)
+    events: list[int] = []
+    for s in found:
+        if len(events) < SLOW_MAX_EVENTS and all(abs(s["frame"] - e) > SLOW_SPAN for e in events):
+            events.append(s["frame"])
+    hold = max(SLOW_FACTOR, round(fps * SLOW_HOLD_S))
+    repeats: dict[int, int] = {}
+    for e in events:
+        for d in range(-SLOW_SPAN + 1, SLOW_SPAN):
+            a = abs(d)
+            r = hold if a == 0 else SLOW_FACTOR if a <= SLOW_FLAT else \
+                round(1 + (SLOW_FACTOR - 1) * (SLOW_SPAN - a) / (SLOW_SPAN - SLOW_FLAT))
+            repeats[e + d] = max(repeats.get(e + d, 1), r)
+    return repeats
 
 
 def video_opts(d: dict | None) -> dict:
@@ -79,10 +137,14 @@ def video_opts(d: dict | None) -> dict:
         stamp = bool(int(d.get("video_stamp", 1)))
     except (TypeError, ValueError):
         stamp = True
+    try:
+        slow = bool(int(d.get("video_slow", 0)))
+    except (TypeError, ValueError):
+        slow = False
     return {"fps": fps if fps in VIDEO_FPS else 25, "crf": min(max(crf, 10), 35),
             "codec": codec if codec in VIDEO_CODECS else "h264",
             "ema": 1.0 if rem > 0 else round(min(max(ema, 0.05), 1.0), 3), "rem": rem,
-            "stamp": stamp}
+            "stamp": stamp, "slow": slow}
 SETTINGS = Path("/var/lib/minicam/allsky_settings.json")
 # mode « événements seulement » : seules sont écrites les poses autour d'une
 # détection d'un type choisi (EVENT_CONTEXT avant et après) et une pose de
@@ -449,6 +511,13 @@ def _video_worker() -> None:
                 sinfo = json.loads((session_dir / "session_info.json").read_text())
             except Exception:
                 sinfo = {}
+            if opts.get("slow"):
+                try:
+                    streaks = json.loads((session_dir / "streaks.json").read_text())
+                except (OSError, ValueError):
+                    streaks = []
+                settings["slow_repeats"] = slow_repeats(streaks, opts["fps"],
+                                                        sinfo.get("exposure_ms", 1000.0) / 1000)
             if sinfo.get("tone_curve", "gamma") != "gamma":
                 # JPEG/PNG déjà étirés à la capture : pas de second étirement
                 # (ni saturation supplémentaire)
