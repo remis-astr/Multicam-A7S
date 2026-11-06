@@ -414,6 +414,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     if mode != "raw_fits" and camera.tone_curve != "gamma":
         session_info["tone_curve"] = camera.tone_curve
         session_info["sky_level"] = camera.sky_level
+        session_info["sky_pct"] = camera.sky_pct
     (session_dir / "session_info.json").write_text(json.dumps(session_info))
 
     # Allsky : traînées pendant la séquence, vidéo MP4 à la fin (options de la page)

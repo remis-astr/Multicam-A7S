@@ -253,7 +253,7 @@ driver imx327_mipi      camera/v4l2cam.py   (ctypes : ioctl + USERPTR, sans libc
     le secours sans modèle. Vignettes et `streaks.json` par session.
     Calculs par pixel autour du réseau en **Halide** (`native/streakprep_gen.cpp`,
     identiques au bit près au code numpy de secours) et, pour la 4K, StreakNet
-    en une passe 1088×1920 (`npu/streaknet_1088.nb`, même quantification) :
+    en une passe 1088×1920 (`npu/streaknet_1088.nb`, réseau affiné sur les fausses détections de l'IMX678) :
     64 ms par pose 1080p, 210 ms par pose 4K (665 ms avant).
   - **Objets fixes** : une carte de fréquentation qui s'efface lentement (demi-vie
     ≈ 350 poses) écarte les traînées qui retombent là où beaucoup d'autres ont

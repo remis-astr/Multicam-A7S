@@ -18,6 +18,9 @@ const elToneCurveSelect  = document.getElementById('tone-curve-select');
 const elSkyLevelRow      = document.getElementById('sky-level-row');
 const elSkyLevelInput    = document.getElementById('sky-level-input');
 const elSkyLevelVal      = document.getElementById('sky-level-val');
+const elSkyPctRow        = document.getElementById('sky-pct-row');
+const elSkyPctInput      = document.getElementById('sky-pct-input');
+const elSkyPctVal        = document.getElementById('sky-pct-val');
 const elBrightnessInput  = document.getElementById('brightness-input');
 const elWbAutoInput      = document.getElementById('wb-auto-input');
 const elResSelect        = document.getElementById('res-select');
@@ -38,6 +41,7 @@ function setControls(enabled) {
   elSaturationInput.disabled = !enabled;
   elToneCurveSelect.disabled = !enabled;
   elSkyLevelInput.disabled = !enabled;
+  elSkyPctInput.disabled = !enabled;
   elBrightnessInput.disabled = !enabled;
   elResSelect.disabled       = !enabled;
   if (document.getElementById('btn-tl-start'))
@@ -137,6 +141,10 @@ function connect() {
         elSkyLevelInput.value = Math.round(msg.sky_level * 100);
         elSkyLevelVal.textContent = elSkyLevelInput.value + ' %';
       }
+      if (msg.sky_pct !== undefined) {
+        elSkyPctInput.value = Math.round(msg.sky_pct);
+        elSkyPctVal.textContent = elSkyPctInput.value + ' %';
+      }
     }
 
     if (msg.cmd === 'error')        setStatus('Erreur : ' + msg.detail);
@@ -233,13 +241,19 @@ attachValueInput(elContrastInput,   0,  32, () => sendIsp());
 attachValueInput(elSharpnessInput,  0,  16, () => sendIsp());
 attachValueInput(elSaturationInput, 0,  32, () => sendIsp());
 attachValueInput(elBrightnessInput, -1,  1, () => sendIsp());
-function updateSkyLevelRow() { elSkyLevelRow.classList.toggle('hidden', elToneCurveSelect.value !== 'asinh'); }
+function updateSkyLevelRow() {
+  const off = elToneCurveSelect.value !== 'asinh';
+  elSkyLevelRow.classList.toggle('hidden', off);
+  elSkyPctRow.classList.toggle('hidden', off);
+}
 elToneCurveSelect.addEventListener('change', () => {
   updateSkyLevelRow();
   send({ cmd: 'set_tone_curve', value: elToneCurveSelect.value });
 });
 elSkyLevelInput.addEventListener('input', () => { elSkyLevelVal.textContent = elSkyLevelInput.value + ' %'; });
 elSkyLevelInput.addEventListener('change', () => send({ cmd: 'set_sky_level', value: elSkyLevelInput.value / 100 }));
+elSkyPctInput.addEventListener('input', () => { elSkyPctVal.textContent = elSkyPctInput.value + ' %'; });
+elSkyPctInput.addEventListener('change', () => send({ cmd: 'set_sky_pct', value: Number(elSkyPctInput.value) }));
 
 elResSelect.addEventListener('change', () => {
   send({ cmd: 'set_mode', value: elResSelect.value });
@@ -831,10 +845,12 @@ async function _toggleStreaks(card, sid) {
   box.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;margin-top:6px;width:100%;';
   box.addEventListener('click', e => e.stopPropagation());
   const list = await (await fetch(`/timelapse/sessions/${sid}/streaks`)).json();
+  // les plus brillantes d'abord : les vrais objets avant le bruit
+  list.sort((a, b) => (b.brightness || 0) - (a.brightness || 0));
   for (const st of list.slice(0, 200)) {
     const fig = document.createElement('figure');
     fig.style.cssText = 'margin:0;font-size:11px;text-align:center;';
-    fig.innerHTML = `<img src="/timelapse/sessions/${sid}/streaks/${st.crop}" width="96" height="96" alt="" ` +
+    fig.innerHTML = `<img src="/timelapse/sessions/${sid}/streaks/${st.crop}" width="96" height="96" alt="" loading="lazy" ` +
       `title="image ${st.frame}, ${st.length} px, profil ${st.profile_cv}, trous ${st.gaps}">` +
       `<figcaption>${_KIND_ICON[st.kind] || ''} n°${st.frame}</figcaption>`;
     box.appendChild(fig);
@@ -885,6 +901,7 @@ function _tlSetRunning(running) {
   elSaturationInput.disabled = running;
   elToneCurveSelect.disabled = running;
   elSkyLevelInput.disabled = running;
+  elSkyPctInput.disabled = running;
   elBrightnessInput.disabled = running;
   if (running) {
     elTlPreviewBox.classList.remove('hidden');
@@ -965,6 +982,12 @@ function _modeLabel(m) {
 }
 
 let _galleryTimer = null;
+// Mise à jour pendant un montage : la galerie est reconstruite entièrement,
+// ce qui fermerait les vignettes de détection ouvertes : on attend leur fermeture.
+function _galleryTick() {
+  if (document.querySelector('.tl-streaks')) _galleryTimer = setTimeout(_galleryTick, 3000);
+  else _loadGallery();
+}
 async function _loadGallery() {
   try {
     const [resp, diskResp] = await Promise.all([
@@ -1039,7 +1062,7 @@ async function _loadGallery() {
     clearTimeout(_galleryTimer);
     if (sessions.some(s => (s.replay && s.replay !== 'done' && s.replay !== 'error')
                            || s.video === 'running' || s.video === 'queued'))
-      _galleryTimer = setTimeout(_loadGallery, 3000);
+      _galleryTimer = setTimeout(_galleryTick, 3000);
 
     elGalleryList.querySelectorAll('.gallery-del').forEach(btn => {
       btn.addEventListener('click', async () => {

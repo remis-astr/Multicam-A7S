@@ -21,8 +21,10 @@ from minicam.camera.v4l2cam import (V4L2_CID_EXPOSURE, V4L2_CID_GAIN, Frame, V4L
 log = logging.getLogger(__name__)
 
 TONE_CURVES = ("gamma", "asinh")
-SKY_LEVEL = 0.15     # courbe asinh : niveau du fond du ciel dans l'image (0..1), par défaut
+SKY_LEVEL = 0.10     # courbe asinh : niveau du fond du ciel dans l'image (0..1), par défaut
 SKY_LEVEL_RANGE = (0.05, 0.30)   # bornes du réglage « Fond »
+SKY_PCT = 20.0       # courbe asinh : percentile de l'image pris pour le fond, par défaut
+SKY_PCT_RANGE = (5.0, 50.0)      # bornes du réglage « Noir » (50 = médiane)
 SKY_EMA = 0.15       # lissage du fond et du bruit mesurés d'une pose à l'autre
 
 
@@ -139,8 +141,9 @@ class CameraController:
         if self.tone_curve not in TONE_CURVES:
             self.tone_curve = "gamma"
         self.sky_level: float = min(SKY_LEVEL_RANGE[1], max(SKY_LEVEL_RANGE[0], float(state.get("sky_level", SKY_LEVEL))))
+        self.sky_pct: float = min(SKY_PCT_RANGE[1], max(SKY_PCT_RANGE[0], float(state.get("sky_pct", SKY_PCT))))
         self._sky: "np.ndarray | None" = None     # fond R, G, B (ADU, noir retiré)
-        self._sky_last: "np.ndarray | None" = None  # même mesure, dernière pose, non lissée
+        self._sky_last: "np.ndarray | None" = None  # médiane R, G, B de la dernière pose, non lissée
         self._sky_sigma: float | None = None      # bruit du fond (ADU, plan G)
         # Fenêtre du capteur (profile.zone) : décalage depuis la position
         # centrée du mode, pixels natifs de l'image, déplacé pendant le flux ;
@@ -699,26 +702,41 @@ class CameraController:
         self._persist()
         log.info("Sky level: %.2f", self.sky_level)
 
+    def set_sky_pct(self, pct: float) -> None:
+        """Courbe asinh : percentile de l'image pris pour le fond (réglage
+        « Noir »). Un ciel inégal (nuages, lueur) sous la médiane partirait au
+        noir : un percentile plus bas le garde, au prix d'un ciel plus clair."""
+        with self._lock:
+            self.sky_pct = min(SKY_PCT_RANGE[1], max(SKY_PCT_RANGE[0], float(pct)))
+            self._sky = self._sky_sigma = None
+            self._luts = None
+        self._persist()
+        log.info("Sky percentile: %.0f", self.sky_pct)
+
     def _measure_sky(self, raw: np.ndarray) -> None:
-        """Courbe asinh : fond de chaque canal (médiane, 1 pixel sur 8) et
+        """Courbe asinh : fond de chaque canal (percentile sky_pct, 1 pixel sur 8) et
         bruit (écart de pixels voisins de même couleur, plan G), lissés
         d'une pose à l'autre ; tables refaites si le fond bouge de plus de
         0,1 σ ou le bruit de plus de 2 %."""
         bits = self.raw_bits
         black = self.profile.black_level / 2 ** (16 - bits) if self.profile.black_level else 0.0
         pattern = self.bayer_pattern
-        med = {}
+        low: dict[str, list[float]] = {}
+        med: dict[str, list[float]] = {}
         for dy in (0, 1):
             for dx in (0, 1):
                 c = pattern[dy * 2 + dx]
-                med.setdefault(c, []).append(float(np.median(raw[dy::8, dx::8])) - black)
-        sky = np.array([np.mean(med["R"]), np.mean(med["G"]), np.mean(med["B"])])
+                p, m = np.percentile(raw[dy::8, dx::8], (self.sky_pct, 50.0))
+                low.setdefault(c, []).append(float(p) - black)
+                med.setdefault(c, []).append(float(m) - black)
+        sky = np.array([np.mean(low["R"]), np.mean(low["G"]), np.mean(low["B"])])
         gi = pattern.index("G")
         dy, dx = gi // 2, gi % 2
         g = raw[dy::8, dx::4].astype(np.float32)
         d = g[:, 1:] - g[:, :-1]
         sigma = float(np.median(np.abs(d))) * 1.4826 / np.sqrt(2)
-        self._sky_last = sky
+        # gain automatique : médiane, indépendante du réglage « Noir »
+        self._sky_last = np.array([np.mean(med["R"]), np.mean(med["G"]), np.mean(med["B"])])
         a = SKY_EMA
         if self._sky is None:
             new_sky, new_sigma = sky, sigma
@@ -1017,6 +1035,7 @@ class CameraController:
             "noise_reduction": self.noise_reduction,
             "tone_curve": self.tone_curve,
             "sky_level": self.sky_level,
+            "sky_pct": self.sky_pct,
             "open": self._cam is not None,
         }
 
@@ -1036,6 +1055,7 @@ class CameraController:
             "noise_reduction": self.noise_reduction,
             "tone_curve": self.tone_curve,
             "sky_level": self.sky_level,
+            "sky_pct": self.sky_pct,
             "crop_offset": list(self.crop_offset),
             "zone_size": list(self.zone_size),
             "hdr": self.hdr,

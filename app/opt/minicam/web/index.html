@@ -85,9 +85,14 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           </select>
         </div>
         <div class="slider hidden" id="sky-level-row">
-          <label for="sky-level-input" title="Courbe asinh : luminosité du fond du ciel dans l'image. Plus il est haut, plus l'étirement est fort et le bruit visible">Fond <span class="hint">luminosité du ciel</span></label>
-          <input type="range" id="sky-level-input" min="5" max="30" step="1" value="15" disabled>
-          <span class="range-val" id="sky-level-val">15 %</span>
+          <label for="sky-level-input" title="Courbe asinh : luminosité donnée au fond choisi par « Noir ». Plus il est haut, plus l'étirement est fort et le bruit visible">Fond <span class="hint">luminosité du ciel</span></label>
+          <input type="range" id="sky-level-input" min="5" max="30" step="1" value="10" disabled>
+          <span class="range-val" id="sky-level-val">10 %</span>
+        </div>
+        <div class="slider hidden" id="sky-pct-row">
+          <label for="sky-pct-input" title="Courbe asinh : part de l'image prise comme fond, le reste du ciel passe au-dessus. Baisser garde les zones sombres (nuages, ciel inégal) mais éclaircit le ciel ; 50 % = médiane">Noir <span class="hint">percentile du fond</span></label>
+          <input type="range" id="sky-pct-input" min="5" max="50" step="1" value="20" disabled>
+          <span class="range-val" id="sky-pct-val">20 %</span>
         </div>
         <div class="field">
           <label for="contrast-input">Contraste <span class="hint">0 – 32</span></label>
