@@ -61,6 +61,10 @@ NET_WEAK = (0.5, 12)
 # s'efface de HEAT_DECAY par pose (demi-vie ≈ 350 poses) ; une traînée dont
 # au moins la moitié du tracé passe sur des cases ≥ HEAT_BUSY est rejetée.
 HEAT_CELL, HEAT_DECAY, HEAT_BUSY = 32, 0.998, 1.0
+# Pose perturbée (trop de segments) : seuls restent les segments longs (px
+# pleine résolution) et contrastés (en σ du bruit), s'ils sont peu nombreux ;
+# une vraie perturbation (nuage, phares) en donnerait plus.
+DISTURBED_MIN_LEN, DISTURBED_MIN_SNR, DISTURBED_MAX_KEPT = 100, 5.0, 3
 
 
 # Calculs par pixel autour de StreakNet en Halide (native/streakprep_gen.cpp,
@@ -169,14 +173,15 @@ def same_place(a, b) -> bool:
     return d < 0.3 * L + 4
 
 
-def continues_from(p, w) -> bool:
+def continues_from(p, w, poses: int = 1) -> bool:
     """w prolonge p : même droite, déplacé le long d'elle d'une longueur de
-    traînée environ (pose suivante d'un objet qui traverse le champ)."""
+    traînée environ (pose suivante d'un objet qui traverse le champ), ou
+    d'autant de longueurs que de poses les séparent."""
     if not collinear(p, w):
         return False
     L = max(math.hypot(p[2] - p[0], p[3] - p[1]), math.hypot(w[2] - w[0], w[3] - w[1]))
     d = math.hypot((p[0] + p[2] - w[0] - w[2]) / 2, (p[1] + p[3] - w[1] - w[3]) / 2)
-    return 0.3 * L + 4 <= d <= 2.5 * L + 10
+    return 0.3 * L + 4 <= d <= poses * (2.5 * L + 10)
 
 
 def segments(prob: np.ndarray, thresh: float = 0.5, min_px: int = 10,
@@ -326,7 +331,7 @@ class StreakDetector:
                 segs, diff, mad = self._net(g)
                 if len(segs) > self.max_per_frame:
                     self.disturbed += 1
-                    segs = []
+                    segs = self._stand_out(segs, diff, mad)
                 for seg in segs:
                     streaks.append(self._describe(seg, diff, mad, img))
         elif len(self.history) >= 3:
@@ -440,6 +445,20 @@ class StreakDetector:
             if m is not None and hasattr(m, "close"):
                 m.close()
         self._big = None
+
+    def _stand_out(self, segs: list, diff: np.ndarray, mad: float) -> list:
+        """Segments d'une pose perturbée qui ressortent nettement du reste."""
+        kept = []
+        for x1, y1, x2, y2 in (s[:4] for s in segs):
+            length = math.hypot(x2 - x1, y2 - y1)
+            if length * self.scale < DISTURBED_MIN_LEN:
+                continue
+            n = max(int(length), 2)
+            xs = np.linspace(x1, x2, n).round().astype(int).clip(0, diff.shape[1] - 1)
+            ys = np.linspace(y1, y2, n).round().astype(int).clip(0, diff.shape[0] - 1)
+            if diff[ys, xs].mean() >= DISTURBED_MIN_SNR * mad:
+                kept.append((x1, y1, x2, y2))
+        return kept if len(kept) <= DISTURBED_MAX_KEPT else []
 
     def _describe(self, seg, diff, mad, img) -> Streak:
         x1, y1, x2, y2 = (int(v) for v in seg)

@@ -54,14 +54,25 @@ VIDEO_FPS = (12, 15, 24, 25, 30, 50, 60)
 # météore reste SLOW_HOLD_S à l'écran. Au plus SLOW_MAX_EVENTS, les plus
 # brillants d'abord, pour qu'une nuit de fausses détections reste regardable.
 # Un météore dure moins de METEOR_MAX_S : prolongé sur plus de poses que ça
-# n'en couvre, c'est un avion ou un satellite.
+# n'en couvre, c'est un avion ou un satellite ; sa détection peut avoir des trous
+# de SLOW_LINK poses. Une traînée encore là aux mêmes pixels sur une pose voisine
+# (plus de SLOW_FIXED_RATIO de son contraste) est un objet fixe.
 SLOW_FACTOR = 4
 SLOW_FLAT = 2
 SLOW_SPAN = 5
 SLOW_HOLD_S = 1.0
 METEOR_MAX_S = 1.0
 SLOW_MAX_EVENTS = 10
-SLOW_MIN_BRIGHTNESS = 40.0
+SLOW_MIN_BRIGHTNESS = 40.0       # FITS 12 bits
+SLOW_MIN_BRIGHTNESS_JPEG = 8.0   # JPEG 8 bits étirés
+SLOW_LINK = 5
+# un météore à profil régulier ou la pose suivante d'un météore à cheval sont
+# classés « satellite » : acceptés assez longs, un vrai satellite sort par la durée
+SLOW_SATELLITE_MIN_LEN = 100     # px pleine résolution
+# fond du ciel changeant de plus de ça d'une pose à l'autre : phares sur les
+# fils, aube. Un météore ne change pas le fond (≤ 6 % mesuré, 14 % et plus sinon).
+SLOW_LIGHT_JUMP = 0.10
+SLOW_FIXED_RATIO = 0.5
 
 
 def _half_res(s: dict) -> tuple:
@@ -70,32 +81,121 @@ def _half_res(s: dict) -> tuple:
 
 
 def _poses_seen(s: dict, by_frame: dict[int, list[tuple]]) -> int:
-    """Nombre de poses de suite où la traînée s se prolonge sur la même droite."""
-    n = 1
+    """Nombre de poses, trous compris, où la traînée s se prolonge sur la même droite."""
+    ends = []
     for step in (1, -1):
         seg, f = _half_res(s), s["frame"]
         while True:
-            nxt = next((w for w in by_frame.get(f + step, ()) if continues_from(seg, w)), None)
+            nxt = next(((f + step * k, w) for k in range(1, SLOW_LINK + 1)
+                        for w in by_frame.get(f + step * k, ())
+                        if continues_from(seg, w, k) or continues_from(w, seg, k)), None)
             if nxt is None:
                 break
-            seg, f, n = nxt, f + step, n + 1
-    return n
+            f, seg = nxt
+        ends.append(f)
+    return ends[0] - ends[1] + 1
 
 
-def slow_repeats(streaks: list[dict], fps: int, exposure_s: float = 1.0) -> dict[int, int]:
+def _trail_contrast(gray: np.ndarray, s: dict) -> float:
+    """Contraste de l'image (demi-résolution) le long du segment s, par rapport
+    à deux bandes parallèles de chaque côté."""
+    x1, y1, x2, y2 = _half_res(s)
+    length = max(math.hypot(x2 - x1, y2 - y1), 1.0)
+    t = np.linspace(0.0, 1.0, max(int(length), 2))
+    nx, ny = (y1 - y2) / length, (x2 - x1) / length
+
+    def line(offset: float) -> np.ndarray:
+        xs = np.rint(x1 + t * (x2 - x1) + offset * nx).astype(int)
+        ys = np.rint(y1 + t * (y2 - y1) + offset * ny).astype(int)
+        ok = (xs >= 0) & (xs < gray.shape[1]) & (ys >= 0) & (ys < gray.shape[0])
+        return gray[ys[ok], xs[ok]]
+
+    on = np.concatenate([line(o) for o in (-1, 0, 1)])
+    off = np.concatenate([line(o) for o in (-8, -6, 6, 8)])
+    return float(np.median(on) - np.median(off)) if on.size and off.size else 0.0
+
+
+def _is_fixed(s: dict, load) -> bool:
+    """La traînée s est déjà là aux mêmes pixels sur une pose voisine."""
+    img = load(s["frame"])
+    here = _trail_contrast(img, s) if img is not None else 0.0
+    if here <= 0:
+        return False
+    return any(g is not None and _trail_contrast(g, s) > SLOW_FIXED_RATIO * here
+               for g in (load(s["frame"] - 1), load(s["frame"] + 1)))
+
+
+def _light_changed(frame: int, load) -> bool:
+    """Le fond du ciel saute entre cette pose et une voisine."""
+    here = load(frame)
+    if here is None:
+        return False
+    sky = float(np.median(here[::8, ::8]))
+    for g in (load(frame - 1), load(frame + 1)):
+        if g is not None:
+            other = float(np.median(g[::8, ::8]))
+            if abs(sky - other) > SLOW_LIGHT_JUMP * max(sky, other):
+                return True
+    return False
+
+
+def _slow_candidate(s: dict, min_brightness: float) -> bool:
+    if s.get("brightness", 0) < min_brightness:
+        return False
+    return s.get("kind") == "météore" or (
+        s.get("kind") == "satellite"
+        and math.hypot(s["x2"] - s["x1"], s["y2"] - s["y1"]) >= SLOW_SATELLITE_MIN_LEN)
+
+
+def _frame_loader(session_dir: Path):
+    """numéro de fichier -> image grise en demi-résolution, ou None."""
+    files = {int(f.stem): f for f in session_dir.iterdir()
+             if f.stem.isdigit() and f.suffix.lower() in (".fits", ".jpg", ".png")}
+    fits_files = [f for f in files.values() if f.suffix.lower() == ".fits"]
+    fix_rows = bool(fits_files) and rowfix.wanted(_fits_instrument(fits_files[0]))
+
+    def load(frame: int) -> np.ndarray | None:
+        f = files.get(frame)
+        try:
+            if f is None:
+                return None
+            if f.suffix.lower() == ".fits":
+                from astropy.io import fits
+                raw = fits.getdata(f).astype(np.uint16)
+                raw = rowfix.correct_u16(raw) if fix_rows else raw
+                h, w = raw.shape[0] // 2 * 2, raw.shape[1] // 2 * 2
+                return raw[:h, :w].reshape(h // 2, 2, w // 2, 2).mean((1, 3), dtype=np.float32)
+            g = cv2.imread(str(f), cv2.IMREAD_GRAYSCALE)
+            return None if g is None else cv2.resize(
+                g, (g.shape[1] // 2, g.shape[0] // 2), interpolation=cv2.INTER_AREA).astype(np.float32)
+        except (OSError, ValueError):
+            return None
+    return load
+
+
+def slow_repeats(streaks: list[dict], fps: int, exposure_s: float = 1.0, load=None,
+                 min_brightness: float = SLOW_MIN_BRIGHTNESS) -> dict[int, int]:
     """Ralenti d'après streaks.json : {numéro de fichier : nombre d'écritures}.
-    Une détection à moins de SLOW_SPAN poses d'un événement retenu en fait partie."""
+    Une détection à moins de SLOW_SPAN poses d'un événement retenu en fait partie.
+    load(numéro) rend l'image grise en demi-résolution, pour écarter les objets fixes."""
     by_frame: dict[int, list[tuple]] = {}
     for s in streaks:
         by_frame.setdefault(s["frame"], []).append(_half_res(s))
-    max_poses = math.ceil(METEOR_MAX_S / max(exposure_s, 0.01))
-    found = sorted((s for s in streaks if s.get("kind") == "météore"
-                    and s.get("brightness", 0) >= SLOW_MIN_BRIGHTNESS
+    max_poses = math.ceil(METEOR_MAX_S / max(exposure_s, 0.01)) + 1  # à cheval sur deux poses
+    found = sorted((s for s in streaks if _slow_candidate(s, min_brightness)
                     and _poses_seen(s, by_frame) <= max_poses),
                    key=lambda s: s["brightness"], reverse=True)
+    cache: dict[int, np.ndarray | None] = {}
+
+    def cached(frame: int) -> np.ndarray | None:
+        if frame not in cache:
+            cache[frame] = load(frame)
+        return cache[frame]
+
     events: list[int] = []
     for s in found:
-        if len(events) < SLOW_MAX_EVENTS and all(abs(s["frame"] - e) > SLOW_SPAN for e in events):
+        if len(events) < SLOW_MAX_EVENTS and all(abs(s["frame"] - e) > SLOW_SPAN for e in events) \
+                and not (load and (_is_fixed(s, cached) or _light_changed(s["frame"], cached))):
             events.append(s["frame"])
     hold = max(SLOW_FACTOR, round(fps * SLOW_HOLD_S))
     repeats: dict[int, int] = {}
@@ -517,7 +617,10 @@ def _video_worker() -> None:
                 except (OSError, ValueError):
                     streaks = []
                 settings["slow_repeats"] = slow_repeats(streaks, opts["fps"],
-                                                        sinfo.get("exposure_ms", 1000.0) / 1000)
+                                                        sinfo.get("exposure_ms", 1000.0) / 1000,
+                                                        _frame_loader(session_dir),
+                                                        SLOW_MIN_BRIGHTNESS if any(session_dir.glob("[0-9]*.fits"))
+                                                        else SLOW_MIN_BRIGHTNESS_JPEG)
             if sinfo.get("tone_curve", "gamma") != "gamma":
                 # JPEG/PNG déjà étirés à la capture : pas de second étirement
                 # (ni saturation supplémentaire)
