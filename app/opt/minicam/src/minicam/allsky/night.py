@@ -23,6 +23,7 @@ import queue
 import shutil
 import threading
 import time
+from datetime import datetime
 from collections import deque
 from pathlib import Path
 
@@ -241,10 +242,14 @@ def video_opts(d: dict | None) -> dict:
         slow = bool(int(d.get("video_slow", 0)))
     except (TypeError, ValueError):
         slow = False
+    try:
+        sky = bool(int(d.get("video_sky", 0)))
+    except (TypeError, ValueError):
+        sky = False
     return {"fps": fps if fps in VIDEO_FPS else 25, "crf": min(max(crf, 10), 35),
             "codec": codec if codec in VIDEO_CODECS else "h264",
             "ema": 1.0 if rem > 0 else round(min(max(ema, 0.05), 1.0), 3), "rem": rem,
-            "stamp": stamp, "slow": slow}
+            "stamp": stamp, "slow": slow, "sky": sky}
 SETTINGS = Path("/var/lib/minicam/allsky_settings.json")
 # mode « événements seulement » : seules sont écrites les poses autour d'une
 # détection d'un type choisi (EVENT_CONTEXT avant et après) et une pose de
@@ -578,6 +583,21 @@ def _video_size(files: list[Path], settings: dict) -> tuple[int, int]:
     return w, h
 
 
+def _sky_overlay(session_dir: Path, settings: dict):
+    """Tracé des constellations de la séance (étalonnage fait ou tenté ici)."""
+    from minicam.allsky import skycal
+    if settings.get("orient", "Normale") != "Normale":
+        _update_info(session_dir, sky="orientation non gérée")
+        return None
+    _update_info(session_dir, sky="étalonnage")
+    cal = skycal.ensure(session_dir)
+    if cal is None:
+        _update_info(session_dir, sky="non étalonnée")
+        return None
+    _update_info(session_dir, sky="ok")
+    return skycal.SkyOverlay(cal)
+
+
 def _video_worker() -> None:
     global _app
     # nice 10 pour ce thread et ceux qu'il crée (pools d'AllskyStudio, ffmpeg)
@@ -663,7 +683,25 @@ def _video_worker() -> None:
             out = session_dir / "timelapse.mp4"
             # fichier temporaire : un montage interrompu ne détruit pas la vidéo précédente
             part = session_dir / "timelapse.part.mp4"
-            engine.night_video(_app, src, str(part), settings, denoise=model, denoise_input=in_model)
+            sky = _sky_overlay(session_dir, settings) if opts.get("sky") else None
+            stamp_wanted = settings["timestamp"]
+            orig_stamp = _app._draw_stamp
+            if sky is not None:
+                # tracé au moment où l'heure de la pose est incrustée (après orientation)
+                settings["timestamp"] = True
+
+                def stamp(img, text, _sky=sky, _orig=orig_stamp, _want=stamp_wanted):
+                    try:
+                        _sky.draw(img, datetime.strptime(text, "%Y-%m-%d %H:%M:%S").timestamp())
+                    except Exception:
+                        log.exception("[allsky] constellations")
+                    if _want:
+                        _orig(img, text)
+                _app._draw_stamp = stamp
+            try:
+                engine.night_video(_app, src, str(part), settings, denoise=model, denoise_input=in_model)
+            finally:
+                _app._draw_stamp = orig_stamp
             os.replace(part, out)
             _update_info(session_dir, video="done", video_s=round(time.monotonic() - t0, 1))
             log.info("[allsky] %s : vidéo en %.0f s", out, time.monotonic() - t0)

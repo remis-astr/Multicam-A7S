@@ -1,0 +1,16 @@
+#!/bin/sh
+# Install the Skyshot "Full learned" index (843 MB, data for non-commercial use,
+# see its LICENSE-DATA.txt) into /var/lib/minicam/skyshot, with the checked
+# downloader of the Skyshot repository (copy fetched by cargo when building the
+# service). Run as root once; never shipped in the Multicam repositories.
+set -e
+dest=/var/lib/minicam/skyshot
+[ -d "$dest/index" ] && { echo "index déjà installé : $dest/index"; exit 0; }
+src=$(find /home/radxa/.cargo/git/checkouts -maxdepth 2 -type d -path '*skyshot-solver*' | sort | tail -1)
+[ -f "$src/tools/fetch_data.py" ] || { echo "dépôt Skyshot introuvable : construire d'abord le service"; exit 1; }
+tmp=$(mktemp -d /var/lib/minicam/skyshot-dl.XXXXXX)
+python3 "$src/tools/fetch_data.py" --preset full --cache "$tmp/cache" --dest "$tmp/full"
+mv "$tmp/full" "$dest"
+rm -r "${tmp:?}"
+chown -R radxa:radxa "$dest"
+echo "index installé : $dest/index"

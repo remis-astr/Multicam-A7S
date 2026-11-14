@@ -1,0 +1,21 @@
+[Unit]
+Description=Multicam plate solving (Skyshot index kept open, stops when idle)
+Requires=minicam-platesolve.socket
+After=minicam-platesolve.socket
+
+[Service]
+Type=simple
+User=radxa
+ExecStart=/opt/minicam/native/platesolve/minicam-platesolve
+Environment=MINICAM_PLATESOLVE_INDEX=/var/lib/minicam/skyshot/index
+Environment=MINICAM_PLATESOLVE_IDLE_S=300
+# Measured 14/11: 41 MB median, 290-400 MB during a long unsuccessful search.
+# Past this the kernel kills the solver alone, never the capture service.
+MemoryMax=500M
+MemorySwapMax=0
+# Lower CPU priority than minicam-api (capture, stacking).
+CPUWeight=50
+Nice=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=minicam-platesolve

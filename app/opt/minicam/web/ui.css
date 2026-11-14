@@ -337,6 +337,7 @@ a.btn.btn-primary { background: var(--accent); border-color: var(--accent); colo
 
 .tl-preview-box { overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: #000; }
 .tl-preview-img { display: block; width: 100%; height: auto; }
+.tl-sky-toggle { display: flex; align-items: center; gap: 6px; padding: 6px 8px; font-size: 12px; color: var(--muted); background: var(--panel, transparent); }
 
 /* Galeries (timelapse, photos) et visionneuse */
 .gallery-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }

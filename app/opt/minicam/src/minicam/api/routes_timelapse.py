@@ -15,7 +15,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from minicam.api.routes_capture import _write_fits, cv2_bayer_code, fits_black_level, unpack_raw
-from minicam.allsky import night, rowfix
+from minicam.allsky import night, rowfix, skycal
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -81,10 +81,24 @@ async def auto_gain_measure(request: Request) -> JSONResponse:
                          "exposure_ms": round(camera.exposure_us / 1000, 1)})
 
 @router.get("/timelapse/last.jpg")
-async def timelapse_last_jpg(request: Request) -> Response:
+async def timelapse_last_jpg(request: Request, sky: int = 0) -> Response:
+    """Dernière pose ; sky=1 : constellations tracées dessus si la séance est étalonnée."""
     jpeg = getattr(request.app.state, "tl_last_jpeg", None)
     if jpeg is None:
         return Response(status_code=404)
+    sc = getattr(request.app.state, "tl_skycal", None)
+    if sky and sc is not None and sc.cal:
+        t = getattr(request.app.state, "tl_last_time", None) or time.time()
+
+        def draw(data: bytes) -> bytes:
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            sc.overlay().draw(img, t)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            return buf.tobytes() if ok else data
+        try:
+            jpeg = await asyncio.get_running_loop().run_in_executor(None, draw, jpeg)
+        except Exception:
+            log.exception("tracé des constellations")
     return Response(
         content=jpeg,
         media_type="image/jpeg",
@@ -94,9 +108,11 @@ async def timelapse_last_jpg(request: Request) -> Response:
 
 @router.get("/timelapse/status")
 async def timelapse_http_status(request: Request) -> JSONResponse:
+    sc = getattr(request.app.state, "tl_skycal", None)
     return JSONResponse({
         "running": getattr(request.app.state, "tl_running", False),
         "session": getattr(request.app.state, "tl_session", None),
+        "skycal": sc.state() if sc is not None else None,
     })
 
 
@@ -313,6 +329,10 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             ns.save(idx, path, encoded, **img)
         else:
             path.write_bytes(encoded)
+        # étalonnage astrométrique de la séance (constellations), en arrière-plan
+        sc = getattr(app.state, "tl_skycal", None)
+        if sc is not None and path.exists():
+            sc.on_frame(idx, path)
 
     try:
         jpeg_bytes: bytes | None = None
@@ -352,6 +372,7 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
 
         if jpeg_bytes is not None:
             app.state.tl_last_jpeg = jpeg_bytes
+            app.state.tl_last_time = time.time()
             # Persistent preview for gallery (overwritten each frame)
             (session_dir / "preview.jpg").write_bytes(jpeg_bytes)
 
@@ -421,6 +442,9 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
     app.state.tl_night = None
     if any(params.get(k) for k in ("allsky_video", "allsky_streaks", "allsky_events_only")):
         app.state.tl_night = night.NightSession(session_dir, camera.bayer_pattern, params)
+
+    # étalonnage pour le tracé des constellations (aperçu, montage)
+    app.state.tl_skycal = skycal.LiveCalibrator(session_dir)
 
     app.state.tl_running = True
     app.state.tl_last_jpeg = None
@@ -560,6 +584,7 @@ async def run_timelapse(camera: Any, app: Any, params: dict) -> None:
             except Exception:
                 log.exception("allsky : fin de session")
             app.state.tl_night = None
+        app.state.tl_skycal = None
         if not _sent_terminal:
             _broadcast_nowait(app, {"cmd": "tl_done", "session": session_id, "frames": frame_count})
         await loop.run_in_executor(None, camera.restore_preview_settings)

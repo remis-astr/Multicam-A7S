@@ -785,7 +785,8 @@ fetch('/allsky/capabilities').then(r => r.json()).then(c => {
 
 // Options vidéo : mémorisées, envoyées au départ, à « Refaire la vidéo » et à « Rejouer »
 const _VIDEO_OPTS = [['tl-video-fps', 'video_fps'], ['tl-video-crf', 'video_crf'], ['tl-video-codec', 'video_codec'],
-                     ['tl-video-trail', 'trail'], ['tl-video-stamp', 'video_stamp'], ['tl-video-slow', 'video_slow']];
+                     ['tl-video-trail', 'trail'], ['tl-video-stamp', 'video_stamp'], ['tl-video-slow', 'video_slow'],
+                     ['tl-video-sky', 'video_sky']];
 for (const [id] of _VIDEO_OPTS) {
   const el = document.getElementById(id);
   try { const v = localStorage.getItem(id); if (v !== null) el.value = v; } catch {}
@@ -959,8 +960,24 @@ function _stopTlPreview() {
   if (tlPreviewTimer) { clearInterval(tlPreviewTimer); tlPreviewTimer = null; }
 }
 
+// Constellations sur l'aperçu : tracées par la carte (/timelapse/last.jpg?sky=1)
+// une fois la séance étalonnée ; état de l'étalonnage dans /timelapse/status
+const elTlSky = document.getElementById('tl-preview-sky');
+const elTlSkyState = document.getElementById('tl-sky-state');
+try { elTlSky.checked = localStorage.getItem('tl-preview-sky') === '1'; } catch {}
+elTlSky.addEventListener('change', () => {
+  try { localStorage.setItem('tl-preview-sky', elTlSky.checked ? '1' : '0'); } catch {}
+  _refreshTlPreview();
+});
 function _refreshTlPreview() {
-  elTlPreviewImg.src = `/timelapse/last.jpg?t=${Date.now()}`;
+  elTlPreviewImg.src = `/timelapse/last.jpg?t=${Date.now()}${elTlSky.checked ? '&sky=1' : ''}`;
+  if (!elTlSky.checked) { elTlSkyState.textContent = ''; return; }
+  fetch('/timelapse/status').then(r => r.json()).then(s => {
+    const c = s.skycal;
+    elTlSkyState.textContent = !c ? '' : c.calibrated ? '' :
+      c.busy ? '(étalonnage…)' : c.tries ? `(pas encore étalonnée, ${c.tries} essai${c.tries > 1 ? 's' : ''})`
+      : '(étalonnage après quelques poses)';
+  }).catch(() => {});
 }
 
 // --- Gallery ---

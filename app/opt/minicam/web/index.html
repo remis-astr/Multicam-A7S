@@ -242,6 +242,13 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           </select>
         </div>
         <div class="field">
+          <label for="tl-video-sky" title="Lignes et noms des constellations, étoiles brillantes et objets du catalogue tracés sur la vidéo. La séance est étalonnée par plate solving (pendant la séance, sinon au montage) ; ciel couvert toute la nuit : rien n'est tracé. Sert aussi à « Refaire la vidéo ».">Constellations</label>
+          <select id="tl-video-sky" class="value-input">
+            <option value="0" selected>Non</option>
+            <option value="1">Oui</option>
+          </select>
+        </div>
+        <div class="field">
           <label for="tl-video-slow" title="Ralentit le montage autour des météores détectés (×4 sur quelques poses, pose du météore tenue 1 s ; 10 événements au plus, les plus brillants ; une traînée prolongée sur les poses voisines est écartée). Le classement n'est pas infaillible : un avion peut déclencher le ralenti. Sert aussi à « Refaire la vidéo ».">Ralenti météores</label>
           <select id="tl-video-slow" class="value-input">
             <option value="0" selected>Non</option>
@@ -286,6 +293,9 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         <div id="tl-status" class="tl-status">—</div>
         <div id="tl-preview-box" class="tl-preview-box hidden">
           <img id="tl-preview-img" class="tl-preview-img" src="" alt="Dernière image du timelapse">
+          <label class="tl-sky-toggle" title="Constellations, étoiles brillantes et objets tracés sur l'aperçu, dès que la séance est étalonnée (plate solving en arrière-plan, quelques poses après le début de la nuit)">
+            <input type="checkbox" id="tl-preview-sky"> Constellations <span id="tl-sky-state" class="hint"></span>
+          </label>
         </div>
 
         <div class="group-title">Sessions enregistrées</div>

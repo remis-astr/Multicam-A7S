@@ -25,6 +25,7 @@ from minicam.api.routes_static import router as static_router
 from minicam.api.routes_timelapse import router as timelapse_router
 from minicam.api.routes_wifi import router as wifi_router
 from minicam.api.routes_npu import router as npu_router
+from minicam.api.routes_platesolve import router as platesolve_router
 
 log = logging.getLogger(__name__)
 
@@ -171,5 +172,6 @@ def create_app() -> FastAPI:
     app.include_router(timelapse_router)
     app.include_router(wifi_router)
     app.include_router(npu_router)
+    app.include_router(platesolve_router)
     app.mount("/static", StaticFiles(directory="/opt/minicam/web"), name="static")
     return app

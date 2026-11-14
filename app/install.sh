@@ -14,6 +14,17 @@ apt-get install -y libcedarc-dev-2.0.0-arm64 >/dev/null 2>&1 || echo "libcedarc 
 # Halide preview rendering (libhalide19-dev); without it the preview uses numpy.
 if [ -d /usr/include/halide19 ]; then sh /opt/minicam/native/build.sh; fi
 chown -R radxa:radxa /opt/minicam
+# Plate-solving service (Rust, Skyshot Solver): built as radxa when Rust is
+# installed (~/.cargo), in a 1.8 GB unit (rustc peaks at 1.4 GB) so minicam-api keeps its memory.
+# The index is installed apart: /usr/local/sbin/minicam-platesolve-index.
+if [ -x /home/radxa/.cargo/bin/cargo ]; then
+	systemd-run --quiet --wait --collect --uid=radxa -p MemoryMax=1800M \
+		-E HOME=/home/radxa sh /opt/minicam/native/platesolve/build.sh \
+		|| echo "service de plate solving non construit"
+fi
+install -m 755 system/minicam-platesolve-index /usr/local/sbin/minicam-platesolve-index
+install -m 644 etc/systemd/system/minicam-platesolve.socket /etc/systemd/system/
+install -m 644 etc/systemd/system/minicam-platesolve.service /etc/systemd/system/
 install -m 644 etc/systemd/system/minicam-api.service /etc/systemd/system/
 # Limited root rights for the service: poweroff, clock, sensor overlay and orientation (sudo), LED (udev).
 install -m 755 system/minicam-settime /usr/local/sbin/minicam-settime
@@ -36,4 +47,9 @@ udevadm trigger --action=add --subsystem-match=dma_heap
 udevadm trigger --action=add --name-match=cedar_dev --name-match=cedar_dev_ve2 || true
 systemctl daemon-reload
 systemctl enable minicam-api.service
+# solver started on demand by its socket; a running one is restarted on its new binary
+if [ -x /opt/minicam/native/platesolve/minicam-platesolve ]; then
+	systemctl enable --now minicam-platesolve.socket
+	systemctl try-restart minicam-platesolve.service
+fi
 systemctl restart minicam-api.service

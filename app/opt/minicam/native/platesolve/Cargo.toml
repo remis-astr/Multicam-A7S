@@ -1,0 +1,17 @@
+[package]
+name = "minicam-platesolve"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Multicam plate-solving service: keeps a Skyshot index open, answers on a Unix socket"
+
+[dependencies]
+# Skyshot Solver (Apache 2.0, Adam Jesionkiewicz), pinned commit.
+skyshot-solver = { git = "https://github.com/ashtree74/skyshot-solver.git", rev = "76f01812fe0fc0fcdcbeba1ab89b339b19e1bc9e" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
