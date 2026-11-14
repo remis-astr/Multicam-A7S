@@ -175,12 +175,21 @@ class LiveCalibrator:
 
 
 # ------------------------------------------------------------------ tracé
+_fonts = threading.local()
+
+
 def _font(size: int):
-    from PIL import ImageFont
-    for p in FONT_PATHS:
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
+    """Police chargée une fois par taille et par fil (29 chargements par pose
+    sinon) ; un objet FreeType par fil : montage et aperçu peuvent tracer ensemble."""
+    cache = getattr(_fonts, "d", None)
+    if cache is None:
+        cache = _fonts.d = {}
+    f = cache.get(size)
+    if f is None:
+        from PIL import ImageFont
+        f = next((ImageFont.truetype(p, size) for p in FONT_PATHS if os.path.exists(p)), None)
+        cache[size] = f = f or ImageFont.load_default()
+    return f
 
 
 class SkyOverlay:
