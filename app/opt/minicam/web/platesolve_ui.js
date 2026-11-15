@@ -235,6 +235,65 @@ function savePrefs() {
 }
 
 /** opts : { liveCanvas, stackCanvas, liveShown(): bool, isStacking(): bool } */
+// -------------------------------------------- coordonnées dans les FITS --
+// Luminance de l'empilement (RGBA float, ligne 0 = haut) réduite bin×bin et
+// ramenée en uint16 : même échelle de pixels que la résolution du cadrage.
+function stackLuminance(result, bin) {
+  const { float32Data: d, width: W, height: H } = result;
+  const w = Math.floor(W / bin), h = Math.floor(H / bin);
+  const lum = new Float32Array(w * h);
+  for (let y = 0; y < h * bin; y++) {
+    const row = Math.floor(y / bin) * w;
+    for (let x = 0; x < w * bin; x++) {
+      const i = (y * W + x) * 4;
+      lum[row + Math.floor(x / bin)] += d[i] + d[i + 1] + d[i + 2];
+    }
+  }
+  // haut de l'échelle : 99,99e centile d'un échantillon (pixels chauds écartés)
+  const n = Math.min(lum.length, 50000), step = lum.length / n, s = new Float32Array(n);
+  for (let k = 0; k < n; k++) s[k] = lum[Math.floor(k * step)];
+  s.sort();
+  const hi = s[Math.min(n - 1, Math.floor(n * 0.9999))];
+  if (!(hi > 0)) return null;
+  const out = new Uint16Array(w * h), k = 60000 / hi;
+  for (let i = 0; i < lum.length; i++) out[i] = Math.max(0, Math.min(65535, Math.round(lum[i] * k)));
+  return { data: out, w, h };
+}
+
+/** Cartes FITS des coordonnées de l'empilement : WCS de l'image résolue sur la
+ *  carte, sinon centre du dernier cadrage résolu ; [] si rien (jamais d'exception).
+ *  framing : false pour un empilement de fichiers (le cadrage caméra n'y est pour rien). */
+export async function stackFitsCards(result, { framing = true } = {}) {
+  try {
+    if (!result?.float32Data || !result.width || !result.height) return { cards: [], note: '' };
+    const bin = Math.min(result.width, result.height) >= 800 ? 2 : 1;
+    const lum = stackLuminance(result, bin);
+    if (!lum) return { cards: [], note: 'image vide : pas de coordonnées' };
+    const t = els.target?.value?.trim() ? findTarget(els.target.value.trim()) : null;
+    const q = new URLSearchParams({ width: lum.w, height: lum.h, bin, full_height: result.height,
+                                   framing: framing ? 1 : 0 });
+    if (t) q.set('target', t.desig ? t.desig.split(' · ')[0] : t.name);
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 15000);
+    let s;
+    try {
+      const r = await fetch(`/platesolve/image?${q}`, {
+        method: 'POST', body: lum.data.buffer, signal: ctl.signal,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+      s = await r.json();
+    } finally {
+      clearTimeout(timer);
+    }
+    const note = s.source === 'stack' ? `coordonnées résolues (${hms(s.ra)} ${dms(s.dec)})`
+      : s.source === 'framing' ? 'image non résolue : centre du cadrage seulement'
+      : 'sans coordonnées (image non résolue, pas de cadrage résolu)';
+    return { cards: s.cards ?? [], note };
+  } catch (e) {
+    return { cards: [], note: `sans coordonnées (${e.name === 'AbortError' ? 'délai dépassé' : e.message})` };
+  }
+}
+
 export function initPlateSolve(o) {
   opts = o;
   const $ = (id) => document.getElementById(id);

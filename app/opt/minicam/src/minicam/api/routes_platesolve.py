@@ -8,6 +8,13 @@ POST /platesolve  {"ra"?, "dec"?, "scale_arcsec"?, "deadline_ms"?, "blind"?}
   mode est réutilisée (« blind »: true pour l'ignorer) : la première résolution
   est aveugle, les suivantes ≈ 0,1 s sur l'A7S.
 GET /platesolve/last  dernière solution (ou 404).
+POST /platesolve/image?width&height&bin&full_height[&target][&framing=0]
+  corps : luminance de l'empilement réduite bin×bin, uint16 petit-boutiste, première
+  ligne = haut de l'image. Résout l'image et renvoie les cartes FITS (80 caractères)
+  du FITS pleine résolution écrit de bas en haut par le navigateur : WCS complet
+  (CRVAL, CRPIX, CD, SIP) et centre (RA, DEC, OBJCTRA, OBJCTDEC). Non résolue :
+  centre de la dernière solution du cadrage (PLTSOLVD = F), sinon aucune carte ;
+  framing=0 (empilement de fichiers) : ni indication ni repli sur le cadrage.
 """
 from __future__ import annotations
 
@@ -15,6 +22,7 @@ import asyncio
 import logging
 import time
 
+import numpy as np
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
@@ -88,3 +96,59 @@ async def last_solution(request: Request) -> JSONResponse:
     if not last:
         return JSONResponse({"ok": False, "error": "aucune solution"}, status_code=404)
     return JSONResponse(last)
+
+
+STACK_PATH = "/dev/shm/minicam-platesolve-stack.fits"
+FRAMING_MAX_AGE_S = 12 * 3600
+
+
+@router.post("/platesolve/image")
+async def solve_image(request: Request, width: int, height: int, full_height: int,
+                      bin: int = 2, target: str | None = None,
+                      framing: bool = True) -> JSONResponse:
+    app = request.app
+    if not (16 <= width <= 8192 and 16 <= height <= 8192 and bin in (1, 2, 4)
+            and height * bin <= full_height + bin and full_height <= 16384):
+        return JSONResponse({"ok": False, "error": "dimensions invalides"}, status_code=400)
+    data = await request.body()
+    if len(data) != width * height * 2:
+        return JSONResponse({"ok": False, "error": "taille du corps incorrecte"}, status_code=400)
+    img = np.frombuffer(data, "<u2").reshape(height, width)
+    last = getattr(app.state, "platesolve_last", None)
+    if not framing or (last and time.time() - last.get("time", 0) > FRAMING_MAX_AGE_S):
+        last = None   # empilement de fichiers, ou cadrage trop ancien
+    loop = asyncio.get_running_loop()
+    t0 = time.perf_counter()
+    cards: list[str] = []
+    out = {"ok": True, "solved": False, "source": None}
+    async with _lock:
+        def run() -> dict:
+            platesolve.write_fits_u16(STACK_PATH, img)
+            r = {}
+            if last:
+                # pixel de l'empilement = pixel natif (dématriçage pleine résolution)
+                r = platesolve.solve_file(STACK_PATH, scale_arcsec=last["native_scale_arcsec"] * bin,
+                                          ra=last["ra"], dec=last["dec"], deadline_ms=3000)
+            if r.get("status") != "solved":
+                r = platesolve.solve_file(STACK_PATH, deadline_ms=5000)
+            return r
+        try:
+            r = await loop.run_in_executor(None, run)
+        except platesolve.SolverUnavailable as e:
+            r = {"ok": False, "error": str(e)}
+    if r.get("status") == "solved" and r.get("fits_header"):
+        cards = platesolve.center_cards(r["ra"], r["dec"], True, "plate solving de l'image empilee")
+        cards += platesolve.wcs_cards(r["fits_header"], bin, full_height)
+        out.update(solved=True, source="stack", ra=r["ra"], dec=r["dec"],
+                   scale_arcsec=r["scale_arcsec"] / bin, rotation_deg=r.get("rotation_deg"))
+    elif last:
+        cards = platesolve.center_cards(last["ra"], last["dec"], False,
+                                        "centre du cadrage (Live Stack), approximatif")
+        out.update(source="framing", ra=last["ra"], dec=last["dec"])
+    if target and cards:
+        cards.insert(0, platesolve._card("OBJECT", target, "cible choisie"))
+    out.update(cards=cards, error=r.get("error"), n_stars=r.get("n_stars"),
+               total_ms=(time.perf_counter() - t0) * 1e3)
+    log.info("plate solving de l'empilement : %s (%s) en %.0f ms",
+             out["source"] or "aucune coordonnée", r.get("status") or r.get("error"), out["total_ms"])
+    return JSONResponse(out)

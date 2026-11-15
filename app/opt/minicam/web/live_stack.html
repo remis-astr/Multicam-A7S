@@ -463,7 +463,7 @@ import { HistogramStrip, StatusBar } from './ui_widgets.js';
 import { StreamingStacker } from './stacker.js';
 import { measureShapeMap, drawShapeMap, describeShapeMap } from './star_shape.js';
 import { LivePreview } from './lucky_live.js';
-import { initPlateSolve } from './platesolve_ui.js';
+import { initPlateSolve, stackFitsCards } from './platesolve_ui.js';
 import { DngFileSource } from './dng_file_source.js';
 import { FitsFileSource } from './fits_file_source.js';
 import { detectGpu, ControlWs, savePng, saveFits, formatDate, wsUrl,
@@ -534,6 +534,7 @@ let lastStacker = null;
 let liveView    = null;
 let liveShown   = false;
 const view = () => stacker ?? (liveShown ? liveView : lastStacker);
+let stackFromCamera = true;
 let seqRunning  = false;
 
 let seqTarget   = 0;
@@ -1381,6 +1382,7 @@ btnStart.addEventListener('click', async () => {
     const isFits = (f) => /\.(fits?|fts)$/i.test(f.name);
     const kind = !dngFiles.length ? null : dngFiles.every(isFits) ? 'FITS' : dngFiles.some(isFits) ? 'mixte' : 'DNG';
     sbar.set('source', kind ? `${kind} · ${dngFiles.length} fichiers` : 'Caméra');
+    stackFromCamera = !kind;   // fichiers : ni indication ni repli sur le cadrage caméra
     liveSeen = 0;
     if (kind === 'mixte') {
         elStats.textContent = 'Choisir des fichiers d\'un seul type (DNG ou FITS)';
@@ -1468,7 +1470,10 @@ btnSaveFits.addEventListener('click', async () => {
     btnSaveFits.disabled = true;
     try {
         const result = await v.getStackResult();
-        saveFits(result, `live_${formatDate()}.fits`);
+        elStats.textContent = 'FITS : plate solving de l’empilement…';
+        const ps = await stackFitsCards(result, { framing: liveShown || stackFromCamera });
+        saveFits(result, `live_${formatDate()}.fits`, ps.cards);
+        elStats.textContent = `FITS enregistré, ${ps.note}.`;
     } catch (e) {
         elStats.textContent = 'Erreur FITS : ' + e.message;
     } finally {
@@ -1543,9 +1548,10 @@ async function _finishSeq() {
     // Auto-save
     try {
         const result = await stacker.getStackResult();
-        saveFits(result, `seq_${formatDate()}.fits`);
+        const ps = await stackFitsCards(result, { framing: stackFromCamera });
+        saveFits(result, `seq_${formatDate()}.fits`, ps.cards);
         savePng(canvas, `seq_${formatDate()}.png`);
-        elSeqStatus.textContent = 'Séquence sauvegardée.';
+        elSeqStatus.textContent = `Séquence sauvegardée, ${ps.note}.`;
     } catch (e) {
         elSeqStatus.textContent = 'Erreur sauvegarde : ' + e.message;
     }

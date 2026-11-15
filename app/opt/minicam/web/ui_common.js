@@ -125,7 +125,9 @@ export function savePng(canvas, filename) {
     }, 'image/png');
 }
 
-export function saveFits(result, filename) {
+/** extraCards : cartes FITS de 80 caractères ASCII déjà formatées (WCS du plate
+ *  solving…), insérées avant END. */
+export function saveFits(result, filename, extraCards = []) {
     const { float32Data, width, height, stackedCount, totalExpMs, gainMean, sensor } = result;
     if (!float32Data) throw new Error('Pas de données à sauvegarder');
 
@@ -159,6 +161,7 @@ export function saveFits(result, filename) {
         // capteur des images empilées ; carte absente s'il est inconnu (MP4, SER sans champ)
         ...(sensor ? [card('INSTRUME', sensor, 'Sensor')] : []),
         card('CREATOR',  [document.documentElement.dataset.appName, 'WebGPU Stacker'].filter(Boolean).join(' ')),
+        ...extraCards.filter(c => typeof c === 'string' && c.length === 80),
         card('END'),
     ];
 
