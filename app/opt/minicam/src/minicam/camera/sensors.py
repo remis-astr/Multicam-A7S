@@ -249,10 +249,14 @@ IMX462 = SensorProfile(
     raw_modes=IMX327.raw_modes,
     raw_size=(1920, 1080),
     raw_format="SRGGB12_CSI2P",
-    gain_max=64.0,
+    # effective gain, analog only: x29.5 (register 98) x HCG factor 2.534
+    # (measured 2026-11-16 on a Pi Zero 2 W, as the IMX327's 2.535); HCG
+    # from x3 as the IMX327
+    gain_max=75.0,
     dtoverlay="imx462,clock-frequency=74250000",
     black_level=3840,
     zone=IMX327.zone,
+    hcg_threshold=3.0,
     flip_base=0,
 )
 

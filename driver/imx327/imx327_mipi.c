@@ -140,10 +140,11 @@ MODULE_LICENSE("GPL");
  * IMX327 (Innomaker, 2026-10-26, pixels never saturated): 2.535 at every
  * register (0..40, +/-0.2 %); gain law exactly 0.3 dB/step. Dark noise at
  * the same effective gain: HCG about x0.74 (about 26 % less).
- * IMX462: not measured.
+ * IMX462 (2026-11-16, on a Pi Zero 2 W, LCG and HCG frames alternated in
+ * one stream): 2.535 at register 40, 2.532 at 80.
  */
 #ifdef IMX462
-#define IMX327_HCG_FACTOR_MILLI	0
+#define IMX327_HCG_FACTOR_MILLI	2534
 #else
 #define IMX327_HCG_FACTOR_MILLI	2535
 #endif
