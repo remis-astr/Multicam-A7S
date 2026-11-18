@@ -83,7 +83,7 @@ carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique 
 | Enregistrement SER sur la carte (8 ou 16 bits, ROI) | Oui, tampon RAM vidé vers la SD (~72 Mo/s) |
 | Balance des blancs | Automatique (gray world) par défaut, ou manuelle |
 | Heure prise sur le navigateur (pas de NTP sur le point d'accès) | Oui |
-| Point d'accès Wi-Fi `MULTICAM` | Oui, Wi-Fi 6 (HE), 5 GHz, 80 MHz |
+| Point d'accès Wi-Fi `MULTICAM` | Oui, Wi-Fi 6 (HE), 5 GHz, canal 149, 80 MHz |
 | Éteindre depuis la page, LED | Oui |
 | Redémarrer depuis la page | **Non** : impossible sur cette carte (voir Pièges) |
 | Choix du capteur (page Système) | Oui : change l'overlay actif, puis arrêt et cycle d'alimentation |
@@ -557,8 +557,16 @@ Sur la carte, IMX327 en RAW 12 bits :
   et sur des nuits enregistrées par un Pi Zero 2 W) ; classifieur des
   traînées (satellite / avion / météore) à apprendre ; plus de nuits (fisheye,
   autres poses) pour réapprendre les deux modèles.
-- **Relais de guidage vers le M8S** : code de Multicam conservé, non essayé
-  sur l'A7S.
+- **Guidage par le M8S** : chaîne vérifiée le 18/11/2026 (sous le ciel : à
+  faire). Le M8S rejoint le point d'accès `MULTICAM` en Wi-Fi (192.168.4.2) ;
+  page Guidage, « Caméra guide » = autre carte 192.168.4.2. L'A7S relaie son
+  port 8080 vers le M8S et 8001 vers la caméra guide (relayée par le M8S),
+  règles posées par `/usr/local/sbin/minicam-guide-relay` (seule commande
+  autorisée par sudo, paquet `nftables`). La mise à l'heure de la page passe
+  à la caméra guide puis au M8S (et à la monture). Point d'accès sur le
+  canal 149 : sur le 36, le bloc 36–48 partagé avec une box sur le canal 48
+  faisait tomber le M8S (puce BCM4335) à 0,6–2 Mo/s, contre 12 Mo/s sur le
+  149 (en France, bande à 25 mW).
 
 ---
 

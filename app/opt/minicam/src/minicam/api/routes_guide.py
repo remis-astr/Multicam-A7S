@@ -85,7 +85,6 @@ async def guide_frame(request: Request) -> Response:
 # navigateur soit sur le WiFi ou sur le lien USB (le PC n'a pas de route vers
 # 192.168.4.x).
 GUIDE_RELAY_CAM_PORT = 8001
-_RELAY_TABLE = "guide_relay"
 log = logging.getLogger(__name__)
 
 
@@ -98,28 +97,13 @@ def _run(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
 
 
 def apply_guide_relay(host: str) -> None:
-    """(Re)pose ou retire le relais vers la caméra de guidage distante.
-    Appelé au démarrage de l'API et à chaque changement de /guide/source."""
-    _run("sudo", "nft", "delete", "table", "ip", _RELAY_TABLE)
-    if not host:
-        return
-    _run("sudo", "/usr/sbin/sysctl", "-qw", "net.ipv4.ip_forward=1")
-    r = _run("sudo", "nft", "-f", "-", stdin=f"""
-table ip {_RELAY_TABLE} {{
-    chain prerouting {{
-        type nat hook prerouting priority dstnat; policy accept;
-        tcp dport 8080 dnat to {host}:8080
-        tcp dport {GUIDE_RELAY_CAM_PORT} dnat to {host}:8000
-    }}
-    chain postrouting {{
-        type nat hook postrouting priority srcnat; policy accept;
-        ip daddr {host} tcp dport {{ 8000, 8080 }} masquerade
-    }}
-}}
-""")
+    """(Re)pose ou retire le relais vers la caméra de guidage distante (ou le
+    M8S joint en réseau). Appelé au démarrage de l'API et à chaque changement
+    de /guide/source. Les règles sont posées par minicam-guide-relay (sudo)."""
+    r = _run("sudo", "-n", "/usr/local/sbin/minicam-guide-relay", host)
     if r.returncode != 0:
-        log.error("relais vers la caméra guide %s : %s", host, r.stderr.strip())
-    else:
+        log.error("relais vers la caméra guide %s : %s", host or "(aucune)", r.stderr.strip())
+    elif host:
         log.info("relais vers la caméra guide %s (8080, %d -> 8000)", host, GUIDE_RELAY_CAM_PORT)
 
 

@@ -26,10 +26,13 @@ install -m 755 system/minicam-platesolve-index /usr/local/sbin/minicam-platesolv
 install -m 644 etc/systemd/system/minicam-platesolve.socket /etc/systemd/system/
 install -m 644 etc/systemd/system/minicam-platesolve.service /etc/systemd/system/
 install -m 644 etc/systemd/system/minicam-api.service /etc/systemd/system/
-# Limited root rights for the service: poweroff, clock, sensor overlay and orientation (sudo), LED (udev).
+# Limited root rights for the service: poweroff, clock, sensor overlay and orientation, guiding relay (sudo), LED (udev).
 install -m 755 system/minicam-settime /usr/local/sbin/minicam-settime
 install -m 755 system/minicam-select-sensor /usr/local/sbin/minicam-select-sensor
 install -m 755 system/minicam-sensor-flip /usr/local/sbin/minicam-sensor-flip
+install -m 755 system/minicam-guide-relay /usr/local/sbin/minicam-guide-relay
+# nft for the guiding relay (service nftables left disabled: its default file flushes the ruleset).
+apt-get install -y nftables >/dev/null 2>&1 || echo "nftables absent : pas de relais de guidage"
 visudo -cf system/minicam.sudoers
 install -m 440 system/minicam.sudoers /etc/sudoers.d/minicam
 # Sensor link at 891 Mbit/s (applied at the next boot; set now if idle).

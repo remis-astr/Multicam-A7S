@@ -516,11 +516,12 @@ def _usb_host_ip() -> str:
     return "192.168.7.1"
 
 
-def _notify_m8s() -> None:
-    """Le M8S se recale sur cette carte (puis la monture) sans attendre son
-    cycle de 15 min. Silencieux si aucun M8S n'écoute (Multicam reliée au
-    PC)."""
-    req = urllib.request.Request(f"http://{_usb_host_ip()}:8080/time/sync", method="POST")
+def _notify_m8s(host: str | None = None) -> None:
+    """Le M8S se recale sur sa caméra (puis la monture) sans attendre son
+    cycle de 15 min : par le lien USB (hôte .1) ou, avec `host`, à l'adresse
+    de la source de guidage (M8S joint en réseau, qui relaie sa caméra).
+    Silencieux si aucun M8S n'écoute (Multicam reliée au PC)."""
+    req = urllib.request.Request(f"http://{host or _usb_host_ip()}:8080/time/sync", method="POST")
     try:
         urllib.request.urlopen(req, timeout=10).read()
     except Exception as e:
@@ -556,11 +557,12 @@ async def system_time_set(body: _TimeBody) -> JSONResponse:
         log.info("System clock set from client browser to epoch %.3f", client_s)
         resp = {"ok": True, "action": "set", "epoch_ms": round(time.time() * 1000)}
     _client_synced = True
-    asyncio.get_event_loop().run_in_executor(None, _notify_m8s)
+    host = guide_source_host()
+    if not host:
+        asyncio.get_event_loop().run_in_executor(None, _notify_m8s)
     # Caméra de guidage distante (routes_guide) : elle n'a pas d'horloge non
     # plus, et le M8S se recale sur elle. On lui passe l'heure du navigateur,
     # corrigée du temps écoulé depuis la réception.
-    host = guide_source_host()
     if host:
         fwd_ms = body.epoch_ms + round((time.monotonic() - t_recv) * 1000)
         try:
@@ -569,6 +571,8 @@ async def system_time_set(body: _TimeBody) -> JSONResponse:
         except Exception as e:
             log.warning("heure non transmise à la caméra guide %s : %s", host, e)
             resp["guide_camera"] = f"erreur : {e}"
+        # Puis le M8S (même adresse, port 8080) se recale sur la caméra guide.
+        asyncio.get_event_loop().run_in_executor(None, _notify_m8s, host)
     return JSONResponse(resp)
 
 
