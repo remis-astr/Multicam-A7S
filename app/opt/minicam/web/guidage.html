@@ -333,6 +333,15 @@ async function pollTime() {
     } else if (badSid) $('time-alert').textContent = `Heure/site de la monture incohérents (temps sidéral décalé de ${t.sidereal_error_s} s) : refaire la mise à l'heure via SWS.`;
   } catch { /* monture absente : déjà signalé */ }
 }
+// Le M8S garde une calibration par famille de monture (ALT-AZ, équatoriale).
+const FAMILY_TXT = { ALTAZ: 'ALT-AZ', EQ: 'équatoriale' };
+function calibMissingText(g) {
+  const here = FAMILY_TXT[g.mount_family];
+  if (!here) return 'Pas encore de calibration.';
+  const others = (g.calibrations || []).filter(f => f !== g.mount_family).map(f => FAMILY_TXT[f] || f);
+  return `Pas encore de calibration pour cette monture (${here})`
+    + (others.length ? ` — il en existe une en ${others.join(', ')}, gardée pour cette monture-là.` : '.');
+}
 async function act(el, path, body, okText) {
   try { await api(path, body); msg(el, okText || 'OK', 'g-ok'); } catch (e) { msg(el, e.message, 'g-err'); }
 }
@@ -585,7 +594,7 @@ async function pollGuide() {
   const c = g.calibration;
   $('calib-info').textContent = c
     ? `Calibration du ${new Date(c.time * 1000).toLocaleString('fr-FR')} — ${c.mount_type || ''}, Déc ${c.dec_deg.toFixed(1)}°, orthogonalité ${c.ortho_error_deg}°, jeu Déc ${c.backlash_ms} ms`
-    : 'Pas encore de calibration.';
+    : calibMissingText(g);
   if (!settingsBuilt) buildSettings(g.settings);
   if (!focusOn && (g.state !== 'idle' || !$('g-preview').src)) refreshPreview();
 }

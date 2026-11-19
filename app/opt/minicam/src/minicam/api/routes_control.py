@@ -534,7 +534,9 @@ def _forward_time(host: str, epoch_ms: int) -> dict:
         data=json.dumps({"epoch_ms": epoch_ms}).encode(),
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=4) as r:
+    # 10 s : relayée par le M8S en Wi-Fi, la requête peut traîner ; avec 4 s
+    # l'A7S signalait un échec alors que la caméra l'appliquait (19/11/2026).
+    with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())
 
 
