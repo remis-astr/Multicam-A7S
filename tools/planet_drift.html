@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Planète qui dérive (essai du suivi)</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px system-ui, sans-serif; color: #ccc; }
+  canvas { display: block; }
+  #panel { position: fixed; top: 8px; left: 8px; background: rgba(20,20,20,.85); padding: 8px 10px; border-radius: 6px;
+           display: grid; grid-template-columns: auto 160px 48px; gap: 4px 8px; align-items: center; }
+  #panel.hidden { display: none; }
+  #panel button { grid-column: span 3; }
+  .hint { grid-column: span 3; opacity: .7; font-size: 11px; max-width: 260px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <label>Diamètre (px)</label><input id="size" type="range" min="10" max="400" value="80"><span id="size-v"></span>
+  <label>Vitesse (px/s)</label><input id="speed" type="range" min="0" max="200" value="10"><span id="speed-v"></span>
+  <label>Direction (°)</label><input id="dir" type="range" min="0" max="359" value="30"><span id="dir-v"></span>
+  <label>Agitation (px)</label><input id="jitter" type="range" min="0" max="20" value="1"><span id="jitter-v"></span>
+  <label>Déformation (px)</label><input id="warp" type="range" min="0" max="15" value="0"><span id="warp-v"></span>
+  <label>Taille des cellules (%)</label><input id="cell" type="range" min="10" max="100" value="35"><span id="cell-v"></span>
+  <label>Luminosité</label><input id="lum" type="range" min="10" max="255" value="230"><span id="lum-v"></span>
+  <label>Bandes</label><input id="bands" type="checkbox" checked><span></span>
+  <button id="pause">Pause (Espace)</button>
+  <button id="center">Recentrer (C)</button>
+  <button id="fs">Plein écran (F)</button>
+  <div class="hint">Agitation : tout le disque bouge d'un bloc. Déformation : les détails bougent
+    chacun de leur côté (cellules de turbulence, en % du rayon), le disque se tord, comme sous un
+    mauvais seeing : c'est elle que le Lucky Stack redresse. La planète rebondit sur les bords de l'écran. Flèches : déplacer d'un coup de 40 px
+    (saut brusque, pour tester le rattrapage au bord). H : masquer ce panneau. Réglages gardés par le navigateur.</div>
+</div>
+<script>
+const c = document.getElementById('c');
+let g = c.getContext('2d');
+const $ = (id) => document.getElementById(id);
+const ids = ['size', 'speed', 'dir', 'jitter', 'warp', 'cell', 'lum'];
+try {
+  const saved = JSON.parse(localStorage.getItem('planet_drift') || '{}');
+  for (const k of ids) if (saved[k] != null) $(k).value = saved[k];
+  if (saved.bands != null) $('bands').checked = saved.bands;
+} catch (e) {}
+const save = () => {
+  const o = { bands: $('bands').checked };
+  for (const k of ids) o[k] = +$(k).value;
+  try { localStorage.setItem('planet_drift', JSON.stringify(o)); } catch (e) {}
+};
+for (const k of ids) {
+  const show = () => { $(k + '-v').textContent = $(k).value; save(); };
+  $(k).addEventListener('input', show); show();
+}
+$('bands').addEventListener('change', () => { srcKey = ''; save(); });
+
+let W, H, x, y, paused = false;
+function resize() {
+  W = c.width = innerWidth; H = c.height = innerHeight;
+  if (x == null) { x = W / 2; y = H / 2; }
+}
+addEventListener('resize', resize); resize();
+
+let vx = 1, vy = 1;   // signes du rebond
+$('pause').onclick = () => { paused = !paused; };
+$('center').onclick = () => { x = W / 2; y = H / 2; };
+$('fs').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
+addEventListener('keydown', (e) => {
+  const k = e.key;
+  if (k === ' ') { paused = !paused; e.preventDefault(); }
+  else if (k === 'c' || k === 'C') $('center').onclick();
+  else if (k === 'f' || k === 'F') $('fs').onclick();
+  else if (k === 'h' || k === 'H') $('panel').classList.toggle('hidden');
+  else {
+    const d = { ArrowLeft: [-40, 0], ArrowRight: [40, 0], ArrowUp: [0, -40], ArrowDown: [0, 40] }[k];
+    if (d) { x += d[0]; y += d[1]; e.preventDefault(); }
+  }
+});
+
+// Planète dessinée une fois par réglage dans un canevas à part, puis
+// déformée cellule par cellule à chaque image
+const src = document.createElement('canvas'), sg = src.getContext('2d');
+let srcKey = '';
+function planetSource(r, lum) {
+  const key = `${r}|${lum}|${$('bands').checked}`;
+  if (key === srcKey) return;
+  srcKey = key;
+  const m = Math.ceil(r) + 20;          // marge : la déformation sort du disque
+  src.width = src.height = 2 * m;
+  sg.clearRect(0, 0, 2 * m, 2 * m);
+  const saved = g;
+  g = sg; drawPlanetFlat(m, m, r, lum); g = saved;
+}
+// Champ de déplacement lisse qui change vite : somme de quelques ondes
+// planes de directions et phases aléatoires, longueur d'onde ~ taille des cellules
+const waves = Array.from({ length: 6 }, () => ({
+  a: Math.random() * 2 * Math.PI, ph: Math.random() * 2 * Math.PI,
+  w: 15 + Math.random() * 25, ax: Math.random() < .5 ? 0 : 1,
+}));
+function field(x, y, t, L) {
+  let dx = 0, dy = 0;
+  for (const v of waves) {
+    const k = 2 * Math.PI / L;
+    const s = Math.sin(k * (x * Math.cos(v.a) + y * Math.sin(v.a)) + v.w * t + v.ph);
+    if (v.ax) dy += s; else dx += s;
+  }
+  return [dx / 1.7, dy / 1.7];
+}
+let srcPx = null, srcPxKey = '';
+function drawPlanet(px, py, r, lum, t) {
+  let amp = +$('warp').value;
+  if (!amp) { drawPlanetFlat(px, py, r, lum); return; }
+  planetSource(r, lum);
+  const S = src.width, m = S / 2, L = Math.max(8, r * +$('cell').value / 100);
+  // pas de repli de l'image : pente du champ (≤ 1,8·amp·2π/L) tenue sous 0,7
+  amp = Math.min(amp, 0.7 * L / (2 * Math.PI * 1.8));
+  if (srcPxKey !== srcKey) { srcPx = sg.getImageData(0, 0, S, S).data; srcPxKey = srcKey; }
+  // champ sur une grille de 8 px, interpolé : chaque pixel affiché lit la
+  // planète en (x − d), d lisse dans l'espace et changeant vite dans le temps
+  const G = 8, n = Math.ceil(S / G) + 1, fx = new Float32Array(n * n), fy = new Float32Array(n * n);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const [dx, dy] = field(i * G - m, j * G - m, t, L);
+    fx[j * n + i] = amp * dx; fy[j * n + i] = amp * dy;
+  }
+  const out = g.createImageData(S, S), o = out.data;
+  for (let y = 0; y < S; y++) {
+    const gj = y / G, j0 = gj | 0, v = gj - j0;
+    for (let x = 0; x < S; x++) {
+      const gi = x / G, i0 = gi | 0, u = gi - i0, k = j0 * n + i0;
+      const dx = (fx[k] * (1 - u) + fx[k + 1] * u) * (1 - v) + (fx[k + n] * (1 - u) + fx[k + n + 1] * u) * v;
+      const dy = (fy[k] * (1 - u) + fy[k + 1] * u) * (1 - v) + (fy[k + n] * (1 - u) + fy[k + n + 1] * u) * v;
+      const sx = Math.round(x - dx), sy = Math.round(y - dy);
+      if (sx < 0 || sy < 0 || sx >= S || sy >= S) continue;
+      const si = (sy * S + sx) * 4, oi = (y * S + x) * 4;
+      o[oi] = srcPx[si]; o[oi + 1] = srcPx[si + 1]; o[oi + 2] = srcPx[si + 2]; o[oi + 3] = 255;
+    }
+  }
+  src2.width = src2.height = S;
+  src2.getContext('2d').putImageData(out, 0, 0);
+  g.drawImage(src2, Math.round(px - m), Math.round(py - m));
+}
+const src2 = document.createElement('canvas');
+function drawPlanetFlat(px, py, r, lum) {
+  g.save();
+  g.beginPath(); g.arc(px, py, r, 0, 2 * Math.PI); g.clip();
+  // assombrissement centre-bord
+  const grad = g.createRadialGradient(px, py, 0, px, py, r);
+  grad.addColorStop(0, `rgb(${lum},${lum * .93 | 0},${lum * .82 | 0})`);
+  grad.addColorStop(1, `rgb(${lum * .55 | 0},${lum * .5 | 0},${lum * .42 | 0})`);
+  g.fillStyle = grad; g.fillRect(px - r, py - r, 2 * r, 2 * r);
+  if ($('bands').checked) {   // bandes nuageuses, de quoi évaluer la netteté
+    g.fillStyle = `rgba(120,70,40,.45)`;
+    for (const [o, h] of [[-.45, .12], [-.2, .1], [.18, .14], [.42, .08]]) g.fillRect(px - r, py + o * r, 2 * r, h * r);
+    g.fillStyle = 'rgba(180,80,60,.6)';
+    g.beginPath(); g.ellipse(px + .3 * r, py + .3 * r, .14 * r, .08 * r, 0, 0, 2 * Math.PI); g.fill();
+  }
+  g.restore();
+}
+
+let last = performance.now();
+function frame(t) {
+  const dt = Math.min(0.1, (t - last) / 1000); last = t;
+  const r = +$('size').value / 2;
+  if (!paused) {
+    const a = +$('dir').value * Math.PI / 180, s = +$('speed').value;
+    x += vx * Math.cos(a) * s * dt; y += vy * Math.sin(a) * s * dt;
+    if (x < r) { x = r; vx = -vx; } else if (x > W - r) { x = W - r; vx = -vx; }
+    if (y < r) { y = r; vy = -vy; } else if (y > H - r) { y = H - r; vy = -vy; }
+  }
+  const j = +$('jitter').value;   // agitation atmosphérique
+  const jx = j ? (Math.random() - .5) * 2 * j : 0, jy = j ? (Math.random() - .5) * 2 * j : 0;
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+  drawPlanet(x + jx, y + jy, r, +$('lum').value, t / 1000);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
