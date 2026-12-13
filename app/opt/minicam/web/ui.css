@@ -216,6 +216,11 @@ details.section[open] > summary::after { content: "−"; }
 }
 :root[data-theme="night"] .view-tools button { border-color: var(--line); }
 .view-tools button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.view-tools select {
+  min-height: 34px; padding: 0 6px; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 6px;
+  background: var(--overlay); color: var(--overlay-text); width: auto;
+}
+.view-tools [hidden] { display: none; }
 .view-banner { position: absolute; top: 12px; left: 12px; right: 210px; z-index: 2; }
 
 .readout {

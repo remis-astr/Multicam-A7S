@@ -179,6 +179,20 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       </div>
       <div class="view-tools">
         <button id="btn-live" aria-pressed="true" title="Direct de la caméra avant le lancement de l'empilement, avec les réglages de la page : seules les images retenues par la présélection de la carte si elle est active, toutes sinon">Direct</button>
+        <select id="live-view" hidden title="Aide à la mise au point (Direct). Brute : l'image telle qu'elle arrive. Recentrée : planète fixe au centre. Mini-stack : moyenne glissante des dernières images recentrées, meilleur juge du niveau de détail. Corrigée (expérimental) : chaque image redressée pour que le limbe retombe sur sa forme moyenne ; sur les essais faits jusqu'ici (vraie vidéo de Jupiter), le gain n'est pas démontré. La netteté affichée en bas sert de repère pendant qu'on tourne la mise au point : à comparer dans la même vue.">
+          <option value="raw">Brute</option>
+          <option value="recentered">Recentrée</option>
+          <option value="stack">Mini-stack</option>
+          <option value="corrected">Corrigée (expérimental)</option>
+        </select>
+        <select id="live-stack-n" hidden title="Mini-stack : nombre d'images corrigées moyennées (stack glissant : chaque nouvelle image remplace la plus ancienne). Plus d'images = plus stable mais plus mou si la correction reste partielle.">
+          <option value="5">5 im.</option>
+          <option value="10" selected>10 im.</option>
+          <option value="20">20 im.</option>
+          <option value="30">30 im.</option>
+          <option value="50">50 im.</option>
+        </select>
+        <button id="btn-vectors" aria-pressed="false" hidden title="Points de contrôle du limbe (cyan) : bord mesuré le long de rayons, écart à sa forme moyenne grossi ×5 (vert < 2 px natifs, jaune < 5, rouge au-delà ; gris = mesure écartée). L'écart moyen s'affiche en bas.">Points</button>
         <button id="btn-zoom" aria-pressed="false" title="Taille réelle (1 pixel = 1 pixel) ou ajustée à la fenêtre">1:1</button>
         <button id="btn-fullscreen" aria-label="Plein écran" title="Plein écran">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
@@ -245,6 +259,11 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <label for="align-radius" title="Chaque image est d'abord recentrée (barycentre de la planète, ou corrélation de phase en mode Surface : la dérive du suivi est rattrapée quelle que soit son amplitude) ; ce rayon ne couvre que l'écart restant : turbulence et imprécision du barycentre. L'augmenter ralentit l'alignement.">Rayon</label>
           <input type="range" id="align-radius" min="8" max="256" step="8" value="16">
           <span class="range-val" id="align-radius-val">16 px</span>
+        </div>
+        <div class="slider" id="ref-frames-row">
+          <label for="ref-frames" title="Référence d'alignement : moyenne des N premières images acceptées, recalées seulement globalement. La turbulence déplace les détails dans tous les sens d'une image à l'autre : dans la moyenne elle se compense et la planète retrouve sa géométrie, vers laquelle chaque image est ensuite redressée (le stack est refait contre cette référence quand elle est prête). 1 = la première image sert de référence : toutes les images sont redressées vers sa déformation à elle. Choix gardé par le navigateur.">Référence</label>
+          <input type="range" id="ref-frames" min="1" max="100" step="1" value="25">
+          <span class="range-val" id="ref-frames-val">25 images</span>
         </div>
       </div>
 
@@ -720,8 +739,30 @@ const elAlignRadius    = document.getElementById('align-radius');
 const elAlignRadiusVal = document.getElementById('align-radius-val');
 const elAlignRadiusRow = document.getElementById('align-radius-row');
 
+const elRefFrames    = document.getElementById('ref-frames');
+const elRefFramesVal = document.getElementById('ref-frames-val');
+const elRefFramesRow = document.getElementById('ref-frames-row');
+try { const n = parseInt(localStorage.getItem('lucky.refFrames')); if (n >= 1 && n <= 100) elRefFrames.value = n; } catch {}
+const showRefFrames = () => {
+    const n = parseInt(elRefFrames.value);
+    elRefFramesVal.textContent = n > 1 ? `${n} images` : '1re image';
+};
+showRefFrames();
+elRefFrames.addEventListener('input', () => {
+    showRefFrames();
+    try { localStorage.setItem('lucky.refFrames', elRefFrames.value); } catch {}
+});
+// Ligne « Référence » des statistiques
+function refLine() {
+    const r = stacker?.referenceStatus;
+    if (!r || !r.frames) return '';
+    if (r.collecting) return `\nRéférence : moyenne en cours ${r.collecting} / ${r.target} images`;
+    return r.frames > 1 ? `\nRéférence : moyenne de ${r.frames} images` : '\nRéférence : 1re image';
+}
+
 elAlignMode.addEventListener('change', () => {
     elAlignRadiusRow.classList.toggle('hidden', elAlignMode.value === 'none');
+    elRefFramesRow.classList.toggle('hidden', elAlignMode.value === 'none');
     if (stacker) stacker.setAlignMode(elAlignMode.value);
 });
 
@@ -928,7 +969,7 @@ function updateStats() {
             `Pool élite : ${el.size} / ${el.capacity} images  |  vues : ${totalSeen}\n` +
             `Score : ${v.lastSharpness.toFixed(4)}  |  Seuil du pool : ${el.minScore.toFixed(4)}\n` +
             `Remplacements : ${el.replaced}  |  Mémoire : ${(el.bytes / 2 ** 20).toFixed(0)} Mo  |  Exposition : ${expS} s`
-            + preselLine();
+            + refLine() + preselLine();
         return;
     }
     const sc     = stacker?.stackedCount ?? 0;
@@ -940,7 +981,7 @@ function updateStats() {
     elStats.textContent =
         `Acceptées : ${sc} / ${totalSeen}  (${rate} %)\n` +
         `Score : ${score}  |  Seuil adaptatif : ${thresh}\n` +
-        `Exposition : ${expS} s  |  Gain moy. : ${gainM}` + preselLine();
+        `Exposition : ${expS} s  |  Gain moy. : ${gainM}` + refLine() + preselLine();
 }
 
 // Direct avant le lancement (lucky_live.js) : même flux et mêmes réglages que
@@ -978,6 +1019,7 @@ function liveOff() {
     live.stop();
     if (liveShown && lastStacker) applyDisplay(lastStacker);
     liveShown = false;
+    showLiveTools(false);
     liveCanvas.hidden = true;
     elLiveChip.hidden = true;
     canvas.hidden = false;
@@ -997,6 +1039,7 @@ async function liveSync() {
     }
     else if (!liveShown) applyDisplay(liveView);
     liveShown = true;
+    showLiveTools(true);
     canvas.hidden = true;
     liveCanvas.hidden = false;
     histStrip.setSource(liveCanvas);
@@ -1007,6 +1050,39 @@ async function liveSync() {
     try { await live.start(liveSettings()); }
     catch (e) { elLiveChip.textContent = `Direct indisponible : ${e.message}`; }
 }
+// Vue du Direct (live_dewarp.js) : brute, corrigée ou mini-stack, vecteurs
+const elLiveView  = document.getElementById('live-view');
+const btnVectors  = document.getElementById('btn-vectors');
+const elStackN    = document.getElementById('live-stack-n');
+try {
+    const v = localStorage.getItem('lucky.liveView');
+    if (['raw', 'recentered', 'stack', 'corrected'].includes(v)) elLiveView.value = v;
+    const sn = localStorage.getItem('lucky.liveStackN');
+    if ([...elStackN.options].some((o) => o.value === sn)) elStackN.value = sn;
+    btnVectors.setAttribute('aria-pressed', String(localStorage.getItem('lucky.liveVectors') === '1'));
+} catch {}
+function applyLiveView() {
+    const vectors = btnVectors.getAttribute('aria-pressed') === 'true';
+    live.setDewarp({ mode: elLiveView.value, vectors, stackN: parseInt(elStackN.value) });
+    elStackN.hidden = elLiveView.hidden || elLiveView.value !== 'stack';
+    try {
+        localStorage.setItem('lucky.liveStackN', elStackN.value);
+        localStorage.setItem('lucky.liveView', elLiveView.value);
+        localStorage.setItem('lucky.liveVectors', vectors ? '1' : '0');
+    } catch {}
+}
+elLiveView.addEventListener('change', applyLiveView);
+elStackN.addEventListener('change', applyLiveView);
+btnVectors.addEventListener('click', () => {
+    btnVectors.setAttribute('aria-pressed', String(btnVectors.getAttribute('aria-pressed') !== 'true'));
+    applyLiveView();
+});
+applyLiveView();
+const showLiveTools = (on) => {
+    elLiveView.hidden = !on; btnVectors.hidden = !on;
+    elStackN.hidden = !on || elLiveView.value !== 'stack';
+};
+
 btnLive.addEventListener('click', () => {
     liveWanted = !liveWanted;
     try { localStorage.setItem('lucky.live', liveWanted ? '1' : '0'); } catch {}
@@ -1042,6 +1118,7 @@ btnStart.addEventListener('click', async () => {
 
     elAlignMode.disabled   = true;
     elAlignRadius.disabled = true;
+    elRefFrames.disabled   = true;
     elBitDepth.disabled    = true;
     elRoi.disabled         = true;
     elMode.disabled        = true;
@@ -1059,6 +1136,7 @@ btnStart.addEventListener('click', async () => {
             alignMode:        elAlignMode.value,
             target:           elTarget.value,
             searchRadius:     parseInt(elAlignRadius.value),
+            refFrames:        parseInt(elRefFrames.value),
             bitDepth:         parseInt(elBitDepth.value),
             roi:              parseRoi(elRoi.value),
             format:           elFormat.value,
@@ -1144,6 +1222,7 @@ btnStop.addEventListener('click', async () => {
     updateStats();
     elAlignMode.disabled   = false;
     elAlignRadius.disabled = false;
+    elRefFrames.disabled   = false;
     elBitDepth.disabled    = false;
     elRoi.disabled         = false;
     elMode.disabled        = false;

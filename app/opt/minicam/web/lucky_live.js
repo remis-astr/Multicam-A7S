@@ -20,6 +20,7 @@
  * Une image en cours de rendu à la fois (contrôle de flux par crédits).
  */
 import { WsFrameReceiver } from './ws_frame_receiver.js';
+import { LiveDewarp } from './live_dewarp.js';
 
 // indices dans le carré 2×2 (0 haut gauche, 1 haut droite, 2 bas gauche, 3 bas droite)
 // : R, premier G, second G, B
@@ -90,6 +91,16 @@ export class LivePreview {
         this._gpu = null;          // { device, ctx, pipeline, ubo, buf, bufSize }
         this._gpuTried = false;
         this._ctx2d = null;
+        // Aides à la mise au point (live_dewarp.js) : vue recentrée,
+        // mini-stack, redressement expérimental, points de contrôle
+        this._dewarpOpts = { mode: 'raw', vectors: false };
+        this.dewarp = null;
+    }
+
+    /** Vue du Direct : mode 'raw' | 'recentered' | 'stack' | 'corrected', vectors, stackN. */
+    setDewarp(opts) {
+        Object.assign(this._dewarpOpts, opts);
+        if (this.dewarp) Object.assign(this.dewarp, this._dewarpOpts);
     }
 
     get running() { return this.rx !== null; }
@@ -102,6 +113,11 @@ export class LivePreview {
     async start({ wsUrl, roi, bitDepth, format, compression, preselect }) {
         this.stop();
         if (!this._gpuTried && this._stretchHook) { this._gpuTried = true; await this._initGpu(); }
+        if (!this.dewarp) {
+            this.dewarp = new LiveDewarp();
+            Object.assign(this.dewarp, this._dewarpOpts);
+        }
+        this.dewarp.reset();
         const rx = new WsFrameReceiver(wsUrl);
         rx.setFlowControl(2);
         rx.setPreselect?.(preselect);
@@ -137,6 +153,7 @@ export class LivePreview {
         rx.setCompression?.(compression);
         rx.setPreselect?.(preselect);
         this._rate = [];
+        this.dewarp?.reset();
     }
 
     stop() {
@@ -255,6 +272,10 @@ export class LivePreview {
                     catch (e) { console.warn('[Direct] WebGPU en échec, rendu CPU :', e); this._gpu = null; }
                 }
                 if (st && !this._gpu) this._drawCpu(pixels, meta, st);
+                if (this.dewarp?.active) {
+                    try { await this.dewarp.process(pixels, meta, this.canvas.getContext('2d')); }
+                    catch (e) { console.warn('[Direct corrigé]', e); }
+                }
             }
             this._status(meta);
         } catch (e) {
@@ -327,6 +348,7 @@ export class LivePreview {
         while (this._rate.length > 2 && now - this._rate[0][0] > 3) this._rate.shift();
         const a = this._rate[0], dt = rec[0] - a[0];
         const head = `Direct (${this.backend}) · ${meta.width}×${meta.height}`
+            + (this.dewarp?.active ? this.dewarp.statusText() : '')
             + (this._lock ? ' · étirement figé (pose/gain changés ; bouger un réglage d\'affichage le recale)' : '');
         if (dt < 0.5) { this.onStatus?.(head); return; }
         if (meta.presel_keep != null && rec[1] != null && a[1] != null) {

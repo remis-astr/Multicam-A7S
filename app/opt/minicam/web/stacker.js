@@ -643,6 +643,17 @@ export class StreamingStacker extends EventTarget {
         // prédite par le recentrage (barycentre du disque) : il ne couvre plus
         // la dérive du suivi, seulement la turbulence et l'erreur du barycentre.
         this._searchRadius     = options.searchRadius ?? 16;
+        // Référence reconstruite (Lucky) : moyenne des refFrames premières
+        // images acceptées, recalées globalement seulement (recentrage, sans
+        // points d'alignement), puis le stack est refait contre elle. La
+        // turbulence déplace les détails dans tous les sens d'une image à
+        // l'autre : dans la moyenne elle se compense, la géométrie est celle
+        // de la planète. Avec la première image comme référence, toutes les
+        // images étaient redressées vers SA déformation, que le stack gardait.
+        // 0 = première image (comportement d'avant).
+        this._refFrames        = options.refFrames ?? 25;
+        this._boot             = null;   // collecte de la référence en cours
+        this._refBuilt         = 0;      // images moyennées dans la référence (0 = une seule)
         this._targetFps        = options.fps ?? null;
         this._initialRoi       = options.roi ?? null;
         this._initialBitDepth  = options.bitDepth ?? null;
@@ -875,6 +886,8 @@ export class StreamingStacker extends EventTarget {
         this._finished        = false;
         this._pool            = [];
         this._poolReplaced    = 0;
+        this._boot            = null;
+        this._refBuilt        = 0;
         this._postActive      = this._postLive;
         if (this._stackWorker) this._stackWorker.postMessage({ type: 'cleanup' });
         this._analyzeWorker?.postMessage({ type: 'set-shift-reference', gray: null });
@@ -1485,10 +1498,12 @@ export class StreamingStacker extends EventTarget {
         const lap = (key) => { const t = performance.now(); this.timings[key].push(t - tStep); tStep = t; };
         // Pool élite : copie de l'image d'origine, pour pouvoir la réanalyser
         // et la retirer du stack plus tard (même analyse → même contribution)
-        const store = this._selection === 'elite' && this._mode !== 'live'
-            ? { data: pixels.buffer.slice(pixels.byteOffset, pixels.byteOffset + pixels.byteLength),
-                format, srcW, srcH, cropSize, bayerPattern, bitDepth }
-            : null;
+        const copy = () => ({ data: pixels.buffer.slice(pixels.byteOffset, pixels.byteOffset + pixels.byteLength),
+                              format, srcW, srcH, cropSize, bayerPattern, bitDepth });
+        const store = this._selection === 'elite' && this._mode !== 'live' ? copy() : null;
+        // Référence en collecte (ou pas encore commencée) : copie gardée pour
+        // refaire le stack contre la référence reconstruite
+        const bootStore = store ?? (this._bootWanted() && (!this._initialized || this._boot) ? copy() : null);
         if (format === 'jpeg' || format === 'png' || format === 'rgba') {
             const imgCopy = pixels.buffer.slice(pixels.byteOffset, pixels.byteOffset + pixels.byteLength);
             analyzed = await this._analyzeImage(new Uint8Array(imgCopy), format, cropSize, frameIdx,
@@ -1560,6 +1575,11 @@ export class StreamingStacker extends EventTarget {
             await this._initStacking(float32Buffer, frameW, frameH, center);
             const zeroShifts = this._alignmentPoints.map(() => ({ dx: 0, dy: 0, quality: 1 }));
             const zero = { dx: 0, dy: 0 };
+            this._refBuilt = 0;
+            this._boot = this._bootWanted()
+                ? { acc: new Float32Array(frameW * frameH * 4), cnt: new Float32Array(frameW * frameH), n: 0, frames: [] }
+                : null;
+            this._bootAdd(float32Buffer, zero, bootStore, exposure_ms, gain);
             await this._stackFrame(float32Buffer, zeroShifts, sharpness, 1.0, zero);
             if (elite) this._pool.push({ score: this._lastSharpness, store, shifts: zeroShifts, offset: zero,
                                          exposure_ms: exposure_ms ?? 0, gain: gain ?? 0 });
@@ -1578,6 +1598,7 @@ export class StreamingStacker extends EventTarget {
                 shifts = this._alignmentPoints.map(() => ({ dx: 0, dy: 0, quality: 1 }));
             }
             lap('align');
+            this._bootAdd(float32Buffer, offset, bootStore, exposure_ms, gain);
             await this._stackFrame(float32Buffer, shifts, sharpness, 1.0, offset);
             lap('stack');
             if (elite) this._pool.push({ score: this._lastSharpness, store, shifts, offset,
@@ -1589,6 +1610,11 @@ export class StreamingStacker extends EventTarget {
         this._totalExpMs += exposure_ms ?? 0;
         this._gainSum    += gain ?? 0;
         if (elite && this._pool.length > this._poolSize) await this._removeWorstFromPool();
+        if (this._boot && this._boot.n >= this._refFrames) {
+            tStep = performance.now();
+            await this._rebuildReference();
+            lap('align');
+        }
 
         // 6. Preview
         const now = performance.now();
@@ -1600,6 +1626,88 @@ export class StreamingStacker extends EventTarget {
             this._previewDone(now);
             lap('preview');
         }
+    }
+
+    _bootWanted() {
+        return this._mode === 'lucky' && this._refFrames > 1 && this._alignMode !== 'none';
+    }
+
+    /** Référence : { frames (moyennées, 1 = première image), collecting, target } */
+    get referenceStatus() {
+        return { frames: this._refBuilt || (this._initialized ? 1 : 0),
+                 collecting: this._boot ? this._boot.n : 0, target: this._refFrames };
+    }
+
+    // Collecte de la référence : image ajoutée à la moyenne, recalée par son
+    // seul décalage global (offset = image − référence : le pixel (x, y) de
+    // la référence est en (x + dx, y + dy) dans l'image), interpolation
+    // bilinéaire ; copie d'origine gardée pour refaire le stack.
+    _bootAdd(buf, offset, store, exposure_ms, gain) {
+        const b = this._boot;
+        if (!b) return;
+        // l'analyse rend un ArrayBuffer (float32 RGBA), pas une vue
+        const f32 = buf instanceof Float32Array ? buf : new Float32Array(buf);
+        const w = this._cropW, h = this._cropH, { acc, cnt } = b;
+        const dx = offset?.dx ?? 0, dy = offset?.dy ?? 0;
+        const ix = Math.floor(dx), iy = Math.floor(dy), fx = dx - ix, fy = dy - iy;
+        const w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+        const x0 = Math.max(0, -ix), x1 = Math.min(w, w - 1 - ix);
+        for (let y = Math.max(0, -iy); y < Math.min(h, h - 1 - iy); y++) {
+            const sy = y + iy;
+            for (let x = x0; x < x1; x++) {
+                const s = (sy * w + x + ix) * 4, t = s + w * 4, o = (y * w + x) * 4;
+                for (let c = 0; c < 4; c++)
+                    acc[o + c] += f32[s + c] * w00 + f32[s + 4 + c] * w10 + f32[t + c] * w01 + f32[t + 4 + c] * w11;
+                cnt[y * w + x] += 1;
+            }
+        }
+        b.n++;
+        // pool élite : les images sont reprises du pool (celles qui y sont restées)
+        if (store && this._selection !== 'elite') b.frames.push({ store, score: this._lastSharpness, exposure_ms, gain });
+    }
+
+    // Fin de collecte : la moyenne devient la référence (nouveaux points
+    // d'alignement, référence de la corrélation de phase en Surface), le
+    // stack est vidé puis refait avec les images collectées (pool élite :
+    // celles du pool), recalées contre elle.
+    async _rebuildReference() {
+        const b = this._boot;
+        this._boot = null;
+        const w = this._cropW, h = this._cropH, { acc, cnt } = b;
+        // bords non couverts par toutes les images : moyenne de celles qui y sont
+        for (let i = 0; i < w * h; i++) {
+            const k = cnt[i] > 0 ? 1 / cnt[i] : 0;
+            for (let c = 0; c < 4; c++) acc[i * 4 + c] *= k;
+        }
+        const elite = this._selection === 'elite';
+        const entries = elite ? this._pool : b.frames;
+        this._pool = [];
+        await this._initStacking(acc, w, h, this._refCenter);
+        this._refBuilt = b.n;
+        this._stackedCount = 0;
+        this._totalExpMs = 0;
+        this._gainSum = 0;
+        for (const e of entries) {
+            const st = e.store, id = -(++this._reqId);
+            // pool élite : la copie doit survivre (retrait ultérieur) ; l'analyse transfère son buffer
+            const data = elite ? st.data.slice(0) : st.data;
+            const a = (st.format === 'jpeg' || st.format === 'png' || st.format === 'rgba')
+                ? await this._analyzeImage(new Uint8Array(data), st.format, st.cropSize, id, st.srcW, st.srcH)
+                : await this._analyze(st.bitDepth === 8 ? new Uint8Array(data) : new Uint16Array(data),
+                                      st.srcW, st.srcH, st.cropSize, st.bayerPattern, id, st.bitDepth);
+            if (!a?.float32Buffer || (a.width ?? w) !== w || (a.height ?? h) !== h) continue;
+            const offset = this._target === 'surface'
+                ? this._surfaceOffset(await this._phaseShift(a.packedGrayBuffer, w, h))
+                : this._recenterOffset(a.center);
+            const shifts = await this._matchTemplates(a.packedGrayBuffer, w, h, offset);
+            await this._stackFrame(a.float32Buffer, shifts, e.score, 1.0, offset);
+            this._stackedCount++;
+            this._totalExpMs += e.exposure_ms ?? 0;
+            this._gainSum    += e.gain ?? 0;
+            if (elite) this._pool.push({ ...e, shifts, offset });
+        }
+        console.log(`[Stacker] référence reconstruite : moyenne de ${b.n} images, ${this._alignmentPoints.length} points d'alignement, ${this._stackedCount} images réempilées`);
+        this.dispatchEvent(new CustomEvent('reference', { detail: this.referenceStatus }));
     }
 
     // Pool élite : retire du stack l'image la moins nette — réanalysée depuis
