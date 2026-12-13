@@ -118,7 +118,11 @@
         ? 'Activer le Direct (avant le lancement) pour tracer sur l’image' : 'Pas d’aperçu';
       else show();
     };
-    btnDraw.onclick = () => setDrawing(!drawing);
+    // Zone relue sur la carte avant chaque tracé : le mode a pu changer
+    // depuis une autre page (retour en native après un crop), ou le suivi
+    // déplacer la fenêtre ; une zone périmée plaçait le tracé au mauvais endroit.
+    const refresh = async () => { const r = await getZone(); if (r) { z = r; show(); } return z; };
+    btnDraw.onclick = async () => { if (!drawing) await refresh(); setDrawing(!drawing); };
     addEventListener('keydown', (e) => {
       if (!drawing) return;
       if (e.key === 'Escape') { setDrawing(false); return; }
@@ -136,7 +140,7 @@
       return { x: bx + (e.clientX - r.left) / r.width * bw, y: by + (e.clientY - r.top) / r.height * bh };
     };
     const native = () => z.analog[0] / z.size[0];   // 2 en binning
-    let start = null;
+    let start = null, fresh = null;
     // phase de capture : la page (zoom, plein écran au double-clic) ne voit
     // pas ces gestes pendant le tracé
     const grab = (e) => { e.stopPropagation(); e.preventDefault(); };
@@ -147,6 +151,7 @@
       if (!v) return;
       pbox.setPointerCapture(e.pointerId);
       start = { e: { clientX: e.clientX, clientY: e.clientY }, v };
+      fresh = refresh();
     }, true);
     pbox.addEventListener('pointermove', (e) => {
       if (!drawing || !start) return;
@@ -158,12 +163,17 @@
       const r = zonePreview(z, Math.abs(q.x - p.x) * s, Math.abs(q.y - p.y) * s);
       info.textContent = `Zone ${r.w}×${r.h} · ≈ ${Math.round(r.fps)} i/s`;
     }, true);
-    pbox.addEventListener('pointerup', (e) => {
+    pbox.addEventListener('pointerup', async (e) => {
       if (!drawing || !start) return;
       grab(e);
-      const a = start.e, v = start.v;
+      const a = start.e;
+      const b = { clientX: e.clientX, clientY: e.clientY };
       start = null;
       rect.style.display = 'none';
+      await fresh;
+      const v = view(z);   // boîte du mode lu à l'instant
+      if (!v) return;
+      e = b;
       const p = toMode(v, a), q = toMode(v, e), s = native();
       const off = { x: Math.round(z.crop_offset[0] + ((p.x + q.x) / 2 - z.size[0] / 2) * s),
                     y: Math.round(z.crop_offset[1] + ((p.y + q.y) / 2 - z.size[1] / 2) * s) };
@@ -174,5 +184,45 @@
       reopen({ x: off.x, y: off.y, width: Math.round(Math.abs(q.x - p.x) * s), height: Math.round(Math.abs(q.y - p.y) * s) });
     }, true);
     for (const t of ['click', 'dblclick']) pbox.addEventListener(t, (e) => { if (drawing) grab(e); }, true);
+
+    trackField(f, (off) => { z.crop_offset = off; show(); });
   });
+
+  // Suivi de la planète par la fenêtre du capteur (page Lucky seulement) :
+  // la carte déplace la fenêtre pendant le flux quand le disque s'écarte du
+  // centre (camera/crop_tracker.py). Les autres pages le coupent.
+  async function trackField(after, onOffset) {
+    const lucky = /lucky/.test(location.pathname);
+    let want = false;
+    try { want = lucky && localStorage.getItem('minicam.track') === '1'; } catch (e) {}
+    const cur = await fetch('/api/track').then((r) => r.json()).catch(() => null);
+    if (cur && cur.enabled !== want) post('/api/track', { enabled: want });
+    if (!lucky) return;
+    const f = document.createElement('div');
+    f.className = 'field';
+    f.innerHTML = `<label title="Planète entière, dans un crop ou une zone tracée : quand le disque s'écarte du centre, la carte déplace la fenêtre lue par le capteur pour le rattraper, sans couper le flux. Les images prises pendant un déplacement ne sont ni envoyées ni enregistrées en SER. Cible Planète. Activable pendant la capture.">Suivi</label>
+      <div style="display:flex;flex-direction:column;gap:4px;min-width:0">
+        <label style="display:flex;gap:6px;align-items:center"><input type="checkbox" class="tk-on"> Suivre la planète</label>
+        <span class="tk-info hint" style="white-space:normal"></span>
+      </div>`;
+    after.insertAdjacentElement('afterend', f);
+    const box = f.querySelector('.tk-on'), out = f.querySelector('.tk-info');
+    box.checked = want;
+    let lastOff = '';
+    function show(s) {
+      if (!s || s.error) return;
+      if (!s.enabled) { out.textContent = s.available ? '' : s.reason; return; }
+      out.textContent = `${s.state} · ${s.moves} déplacement(s) · écart ${s.error[0]}/${s.error[1]} px`;
+      const k = s.offset.join(',');
+      if (k !== lastOff) { lastOff = k; onOffset(s.offset); }
+    }
+    box.onchange = () => {
+      try { localStorage.setItem('minicam.track', box.checked ? '1' : '0'); } catch (e) {}
+      post('/api/track', { enabled: box.checked }).then(show);
+    };
+    show(cur);
+    setInterval(() => {
+      if (box.checked && !document.hidden) fetch('/api/track').then((r) => r.json()).then(show).catch(() => {});
+    }, 1000);
+  }
 })();

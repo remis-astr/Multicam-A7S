@@ -468,6 +468,15 @@ dépôt Radxa (le 6.6.98-1 de l'image est vide).
 - **Lucky Stack** et **Live Stack** : depuis le menu ; le flux RAW
   (`/ws/raw`) part de la carte. Pour un débit Wi-Fi limité, choisir un ROI
   et la « Présélection » (la carte n'envoie que les images les plus nettes).
+- **Suivre la planète** (page Lucky Stack, sous « Zone capteur ») : dans un
+  crop ou une zone tracée, quand le disque s'écarte du centre (zone morte de
+  8 % de la fenêtre, 16 à 40 px, 3 mesures à 10 Hz), la carte déplace la
+  fenêtre du capteur pour le rattraper, sans couper le flux
+  (`camera/crop_tracker.py`, repris de Rpicamera3). Les images prises pendant
+  un déplacement ne sont ni envoyées ni enregistrées en SER. Pas de suivi
+  d'un objet plus grand que la fenêtre (Lune, Soleil). Si l'orientation de
+  l'image inverse le sens d'un axe, il est retourné après le premier
+  déplacement. Coupé par les autres pages.
 - **Enregistrement SER** : section du même nom dans la page Lucky Stack, au
   mode et au ROI choisis. Avant de lancer, la page estime ce que la carte peut
   tenir à la cadence du moment (par exemple 640×480 en 8 bits à 125 i/s :

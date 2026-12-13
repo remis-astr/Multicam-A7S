@@ -505,10 +505,31 @@ class CameraController:
             out.append(v // st * st if v >= 0 else -((-v) // st * st))
         return out[0], out[1]
 
-    def set_crop(self, x: int, y: int) -> tuple[int, int]:
+    def crop_move_unavailable(self) -> str | None:
+        """None si la fenêtre du mode courant peut bouger pendant le flux,
+        sinon la raison (suivi de la planète, crop_tracker.py)."""
+        if self.profile.zone is None:
+            return f"{self.sensor} : fenêtre du capteur non déplaçable"
+        if self._cam is None:
+            return "caméra fermée"
+        mode = self.current_mode
+        if mode.analog is None or mode.analog == self.profile.zone.array:
+            return "mode plein champ (choisir un crop ou tracer une zone)"
+        return None
+
+    def settled(self, sequence: int) -> bool:
+        """L'image `sequence` a-t-elle été prise avec la fenêtre et les
+        réglages en cours (pas pendant un déplacement de la fenêtre ou un
+        changement de pose) ? Pour les fonctions appelées à chaque image
+        (présélection, SER, suivi), que _next_frame ne filtre pas."""
+        return sequence >= self._settle_seq
+
+    def set_crop(self, x: int, y: int, persist: bool = True) -> tuple[int, int]:
         """Déplace la fenêtre du mode courant pendant le flux (pas de
         réouverture) : position prise par le capteur 2 images plus tard (IMX327 :
-        la 2e est une transition surexposée), écartées des captures."""
+        la 2e est une transition surexposée), écartées des captures.
+        persist=False : suivi de la planète (plusieurs fois par seconde, état
+        écrit sur la SD à l'arrêt du suivi)."""
         zone = self.profile.zone
         if zone is None:
             raise ValueError(f"{self.sensor} : fenêtre du capteur non déplaçable")
@@ -521,8 +542,9 @@ class CameraController:
                 with self._cond:
                     last = self._frame.sequence if self._frame else -1
                     self._settle_seq = max(self._settle_seq, last + 2 + _SETTLE_FRAMES)
-        self._persist()
-        log.info("Fenêtre du capteur décalée de %s", self.crop_offset)
+        if persist:
+            self._persist()
+            log.info("Fenêtre du capteur décalée de %s", self.crop_offset)
         return self.crop_offset
 
     def set_zone(self, width: int, height: int, x: int, y: int) -> None:
@@ -1038,6 +1060,9 @@ class CameraController:
             "sky_pct": self.sky_pct,
             "open": self._cam is not None,
         }
+
+    def persist(self) -> None:
+        self._persist()
 
     def _persist(self) -> None:
         state = read_state()

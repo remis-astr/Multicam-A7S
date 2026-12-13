@@ -12,7 +12,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 from minicam.camera.request import MappedArray
 
 from minicam.api import zstd
@@ -35,6 +36,33 @@ def _discard_orphan(task: asyncio.Task) -> None:
     if not task.cancelled() and task.exception() is not None:
         log.info("[ws/raw] capture d'avance abandonnée : %s", task.exception())
 _JPEG_QUALITY = 90
+
+
+# ── Suivi de la planète par la fenêtre du capteur (page Lucky) ────────────
+# camera/crop_tracker.py : mesure sur le flux caméra tant qu'une page lit
+# /ws/raw ; la page Live Stack le coupe à son chargement (sensor_zone.js).
+_tracker = None
+
+
+def tracker(app):
+    global _tracker
+    if _tracker is None or _tracker.camera is not app.state.camera:
+        from minicam.camera.crop_tracker import CropTracker
+        _tracker = CropTracker(app.state.camera, lambda: app.state.raw_clients > 0)
+    return _tracker
+
+
+@router.get("/api/track")
+async def track_get(request: Request) -> JSONResponse:
+    return JSONResponse(tracker(request.app).status())
+
+
+@router.post("/api/track")
+async def track_set(request: Request) -> JSONResponse:
+    body = await request.json()
+    t = tracker(request.app)
+    await asyncio.get_event_loop().run_in_executor(None, t.set_enabled, bool(body.get("enabled")))
+    return JSONResponse(t.status())
 
 
 def _center_box(w_full: int, h_full: int, roi: tuple[int, int] | None) -> tuple[int, int, int, int]:
@@ -258,6 +286,8 @@ class PreselectStream:
             if tuple(request.config["raw"]["size"]) != mode.size:
                 return
             meta = request.get_metadata()
+            if not cam.settled(meta.get("FrameSequence", 0)):
+                return      # prise pendant un déplacement de la fenêtre (suivi)
             bits = cam.raw_bits
             with MappedArray(request, "raw") as m:
                 raw = m.array

@@ -85,6 +85,8 @@ class SerRecorder:
         self.bits = bits
         g = _geometry(camera, bits, roi)
         self.mode, self.box = g["mode"], g["box"]
+        self._x0_crop = camera.width_crop_x0()
+        self.unsettled = 0
         self.w, self.h, self.frame_bytes = g["w"], g["h"], g["frame_bytes"]
         self.raw_bits = camera.raw_bits
         free = shutil.disk_usage(PHOTOS_DIR).free - _DISK_MARGIN
@@ -146,18 +148,25 @@ class SerRecorder:
         if tuple(request.config["raw"]["size"]) != self.mode.size:
             self.request_stop("mode capteur changé")
             return
+        meta = request.get_metadata()
+        if not self.camera.settled(meta.get("FrameSequence", 0)):
+            self.unsettled += 1     # prise pendant un déplacement de la fenêtre
+            return
         with self.cond:
             if not self.free:
                 self.dropped += 1
                 return
             k = self.free.popleft()
         x0, y0, w, h = self.box
+        # modes à crop_width (IMX327/IMX462) : la largeur suit le décalage
+        # horizontal logiciel, qui peut changer en cours (suivi)
+        x0 += self.camera.width_crop_x0() - self._x0_crop
         src = request.array[y0:y0 + h, x0:x0 + w]
         if self.bits == 8:
             np.right_shift(src, self.raw_bits - 8, out=self.ring[k], casting="unsafe")
         else:
             np.left_shift(src, 16 - self.raw_bits, out=self.ring[k])
-        ts = request.get_metadata().get("SensorTimestamp", 0) / 1e9
+        ts = meta.get("SensorTimestamp", 0) / 1e9
         now = time.monotonic()
         with self.cond:
             self.ready.append((k, _ticks(ts + self._clock)))
