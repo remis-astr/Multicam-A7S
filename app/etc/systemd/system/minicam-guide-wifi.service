@@ -1,0 +1,15 @@
+[Unit]
+Description=Multicam guiding camera Wi-Fi (client of MULTICAM 192.168.4.3, else access point MULTICAM-GUIDE)
+Wants=sys-subsystem-net-devices-wlan0.device
+After=sys-subsystem-net-devices-wlan0.device NetworkManager.service
+Conflicts=multicam-ap.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/minicam-guide-wifi
+Restart=on-failure
+RestartSec=5
+SyslogIdentifier=minicam-guide-wifi
+
+[Install]
+WantedBy=multi-user.target

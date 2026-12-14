@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ from typing import Any
 from minicam.api.routes_guide import guide_source_host
 from minicam.api.routes_preview import start_capture_loop
 from minicam.api.routes_timelapse import run_timelapse
-from minicam.config import load_config
+from minicam.config import load_config, read_state, write_state
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -454,6 +455,68 @@ async def system_sensor_set(body: _SensorBody) -> JSONResponse:
     asyncio.get_event_loop().call_later(2.0, lambda: subprocess.Popen(["sudo", "systemctl", "poweroff"]))
     log.info("Sensor switch to %s: overlay set, powering off", body.sensor)
     return JSONResponse({"ok": True, "sensor": body.sensor, "action": "poweroff"})
+
+
+_ROLE_TOOL = "/usr/local/sbin/minicam-role"
+_ROLES = ("main", "guide")
+
+
+class _RoleBody(BaseModel):
+    role: str
+
+
+def _guider_port_open() -> bool:
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", 8080), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+@router.get("/system/role")
+async def system_role_status() -> JSONResponse:
+    """Rôle de la carte : caméra principale (point d'accès MULTICAM, guidage par
+    le M8S ou par une Multicam A7S de guidage) ou caméra de guidage (guideur
+    minicam-guider sur le port 8080, OnStep en USB, client de MULTICAM)."""
+    if not os.path.exists(_ROLE_TOOL):
+        return JSONResponse({"ok": True, "role": "main", "available": False,
+                             "detail": "minicam-role absent (relancer app/install.sh)"})
+    r = await asyncio.get_event_loop().run_in_executor(None, lambda: subprocess.run(
+        [_ROLE_TOOL, "--status"], capture_output=True, text=True, timeout=10))
+    role = r.stdout.strip() if r.stdout.strip() in _ROLES else "main"
+    try:
+        import serial  # noqa: F401 — pyserial, nécessaire au guideur
+        serial_ok = True
+    except ImportError:
+        serial_ok = False
+    ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+    return JSONResponse({"ok": True, "role": role, "available": serial_ok,
+                         "guider_running": role == "guide" and _guider_port_open(),
+                         "serial_ports": ports,
+                         **({} if serial_ok else {"detail": "pyserial absent (relancer app/install.sh)"})})
+
+
+@router.post("/system/role")
+async def system_role_set(body: _RoleBody) -> JSONResponse:
+    """Change de rôle. Le Wi-Fi change aussitôt (le téléphone le perd) : la
+    réponse part d'abord, le changement suit 1,5 s plus tard."""
+    if body.role not in _ROLES:
+        return JSONResponse({"ok": False, "detail": f"rôle inconnu : {body.role}"}, status_code=400)
+    if not os.path.exists(_ROLE_TOOL):
+        return JSONResponse({"ok": False, "detail": "minicam-role absent (relancer app/install.sh)"},
+                            status_code=500)
+    if body.role == "guide":
+        state = read_state()
+        if state.get("guide_source_host"):
+            state["guide_source_host"] = ""      # plus de relais : le port 8080 est le guideur local
+            write_state(state)
+    asyncio.get_event_loop().call_later(1.5, lambda: subprocess.Popen(
+        ["sudo", "-n", _ROLE_TOOL, body.role], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    log.info("Rôle %s demandé", body.role)
+    wifi = ("point d'accès MULTICAM (192.168.4.1)" if body.role == "main" else
+            "client de MULTICAM en 192.168.4.3, sinon point d'accès MULTICAM-GUIDE (192.168.5.1)")
+    return JSONResponse({"ok": True, "role": body.role, "wifi": wifi})
 
 
 @router.post("/system/reboot")

@@ -3,13 +3,15 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>Guidage M8S</title>
+<title>Guidage</title>
 <script>
 try { if (localStorage.getItem('minicam.theme') === 'night') document.documentElement.dataset.theme = 'night'; } catch {}
 </script>
-<!-- Pilotage du M8S (monture OnStep, plate solve, autoguidage) : tout le
-     calcul se fait sur le M8S, cette page affiche et appelle son API (port
-     8080, relayé par la carte reliée au M8S). La caméra de guidage peut être
+<!-- Pilotage du guideur (monture OnStep, plate solve, autoguidage, mise en
+     station polaire) : M8S ou Multicam A7S en rôle caméra de guidage
+     (app/opt/minicam/guider, même API). Tout le calcul se fait sur le
+     guideur, cette page affiche et appelle son API (port 8080, relayé par
+     cette carte). La caméra de guidage peut être
      cette carte ou une autre sur le même WiFi (ex. la Minicam cliente du
      hotspot de la Multicam, réglage /guide/source). Aucune ressource
      externe : au jardin, le téléphone n'a pas internet. -->
@@ -33,7 +35,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
     <a href="/static/guidage.html" aria-current="page">Guidage</a>
     <a href="/static/photos_gallery.html">Galerie</a>
   </nav>
-  <span id="m8s-badge" class="badge connecting">M8S…</span>
+  <span id="m8s-badge" class="badge connecting">Guideur…</span>
   <span id="sim-badge" class="badge badge-sim hidden">Simulation</span>
   <div class="spacer"></div>
   <button id="btn-theme" class="btn-ghost" aria-pressed="false" title="Mode nuit : tout en rouge sombre, pour garder la vision nocturne">
@@ -111,7 +113,9 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <label for="cam-source">Caméra</label>
           <select id="cam-source">
             <option value="">Cette carte</option>
-            <option value="remote">Autre carte sur ce WiFi</option>
+            <option value="192.168.4.2">M8S (192.168.4.2)</option>
+            <option value="192.168.4.3">Multicam A7S de guidage (192.168.4.3)</option>
+            <option value="remote">Autre adresse sur ce WiFi</option>
           </select>
         </div>
         <div class="field hidden" id="cam-host-field">
@@ -134,7 +138,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <label for="cam-focal">Focale guide <span class="hint">mm</span></label>
           <input id="cam-focal" type="number" min="20" max="5000" step="1">
         </div>
-        <p class="note">« Autre carte » : la carte reliée en USB au M8S (ex. Minicam en 192.168.4.3) ; le M8S, la monture et ses réglages caméra passent alors par elle. Mêmes réglages que la page Caméra ; le M8S ne les modifie jamais. Un mode recadré réduit la latence (≈ 0,85 s en 2028×1080, ≈ 0,17 s en 480p) mais contient moins d'étoiles : résoudre de préférence dans un mode large.</p>
+        <p class="note">« Cette carte » : cette Multicam est elle-même la caméra de guidage (rôle choisi dans la page Système) et pilote OnStep en USB. « M8S » : le M8S, client du WiFi MULTICAM, qui relaie sa caméra (Minicam en USB). « Multicam A7S de guidage » : une autre Multicam A7S en rôle caméra de guidage, cliente du WiFi MULTICAM ; elle pilote OnStep en USB. Le guideur, la monture et les réglages de la caméra guide passent alors par cette carte (relais). Mêmes réglages que la page Caméra ; le M8S ne les modifie jamais. Un mode recadré réduit la latence (≈ 0,85 s en 2028×1080, ≈ 0,17 s en 480p) mais contient moins d'étoiles : résoudre de préférence dans un mode large.</p>
         <div id="cam-msg" class="g-msg"></div>
       </div>
     </details>
@@ -145,6 +149,8 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
     <div class="viewport">
       <img id="g-preview" class="g-preview-img" alt="Image de guidage">
       <img id="g-focus" class="g-preview-img hidden" alt="Image directe de la caméra guide">
+      <img id="pa-image" class="g-preview-img hidden" alt="Réglage de la mise en station">
+      <svg id="pa-chart" class="hidden" viewBox="-100 -100 200 200" aria-label="Carte du pôle"></svg>
       <div class="view-tools" role="group" aria-label="Affichage">
         <button id="view-guide" aria-pressed="true" title="Vignette annotée par le M8S (étoiles, pivot), légère pour le WiFi">Guidage</button>
         <button id="view-focus" aria-pressed="false" title="Flux direct de la caméra guide pour la mise au point du chercheur : plus lourd pour le WiFi, s'arrête seul après 5 min sans toucher la page">Mise au point</button>
@@ -173,6 +179,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       <button role="tab" class="tab-capture" data-tab="capture" aria-selected="false">Monture</button>
       <button role="tab" data-tab="align" aria-selected="false">Alignement</button>
       <button role="tab" data-tab="guide" aria-selected="true">Guidage</button>
+      <button role="tab" data-tab="polar" aria-selected="false">Polaire</button>
     </div>
     <div class="tab-panels">
 
@@ -241,9 +248,125 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         </div>
       </div>
 
+
+      <!-- Mise en station polaire : calculée par le guideur de la Multicam A7S
+           de guidage (guider/polar.py), pilotée d'ici par le relais 8080. -->
+      <div class="tab-panel" data-panel="polar" id="sec-polar" hidden>
+        <div class="pa-steps" id="pa-steps">
+          <span data-p="setup">Réglages</span><span data-p="capturing">Poses</span>
+          <span data-p="result">Résultat</span><span data-p="adjust">Réglage vis</span>
+        </div>
+        <div id="pa-status" class="g-msg"></div>
+
+        <div class="pa-panel" data-pa="setup">
+          <div class="field">
+            <label for="pa-support">Support</label>
+            <select id="pa-support">
+              <option value="mount">Monture équatoriale (OnStep)</option>
+              <option value="table">Table équatoriale</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="pa-n">Poses</label>
+            <select id="pa-n"><option value="3">3 (rapide)</option><option value="4">4</option><option value="5">5</option><option value="6">6 (précis)</option></select>
+          </div>
+          <div id="pa-mount-opts" style="display:flex;flex-direction:column;gap:8px;">
+            <div class="field">
+              <label for="pa-travel">Rotation AD totale <span class="hint">°</span></label>
+              <input type="number" id="pa-travel" min="10" max="90" step="5">
+            </div>
+            <div class="field">
+              <label for="pa-dir">Sens</label>
+              <select id="pa-dir"><option value="w">vers l'Ouest</option><option value="e">vers l'Est</option></select>
+            </div>
+            <div class="field check">
+              <label for="pa-auto">Rotation automatique <span class="hint">l'axe AD tourne seul entre les poses</span></label>
+              <input type="checkbox" id="pa-auto">
+            </div>
+          </div>
+          <div class="field">
+            <label for="pa-lat">Latitude <span class="hint">°N, si la monture ne la donne pas</span></label>
+            <input type="number" id="pa-lat" step="0.001">
+          </div>
+          <div class="field">
+            <label for="pa-lon">Longitude <span class="hint">°E</span></label>
+            <input type="number" id="pa-lon" step="0.001">
+          </div>
+          <p class="note" id="pa-site"></p>
+          <ol class="note" id="pa-instr" style="padding-left:18px;margin:0;"></ol>
+          <button id="pa-start" class="btn-primary">Commencer</button>
+        </div>
+
+        <div class="pa-panel" data-pa="capturing">
+          <div class="group-title" id="pa-cap-title"></div>
+          <div class="pa-bar"><div id="pa-cap-bar"></div></div>
+          <p id="pa-cap-instr" class="note"></p>
+          <div id="pa-cap-solve" class="g-msg"></div>
+          <ul class="note" id="pa-cap-list" style="padding-left:18px;margin:0;"></ul>
+          <div class="button-pair">
+            <button id="pa-capture" class="btn-primary">Capturer</button>
+            <button id="pa-resume" class="btn-primary hidden">Reprendre</button>
+            <button id="pa-cancel" class="btn-danger">Annuler</button>
+          </div>
+        </div>
+
+        <div class="pa-panel" data-pa="result">
+          <div class="pa-row pa-total"><span>Erreur totale</span><b id="pa-total">—</b></div>
+          <div class="pa-row"><span>Hauteur</span><b id="pa-dalt">—</b></div>
+          <p class="note" id="pa-alt-hint"></p>
+          <div class="pa-row"><span>Azimut</span><b id="pa-daz">—</b></div>
+          <p class="note" id="pa-az-hint"></p>
+          <p class="note" id="pa-res-note"></p>
+          <p class="note" id="pa-geo"></p>
+          <button id="pa-adjust" class="btn-primary" title="Plate solving en boucle : flèches sur l'image vers la position à atteindre en tournant les vis">Réglage sur l'image</button>
+          <button id="pa-goto" title="GoTo vers la Polaire : les deux vis y déplacent bien le champ">GoTo Polaire</button>
+          <div class="button-pair">
+            <button id="pa-verify">Vérifier</button>
+            <button id="pa-again">Nouveau cycle</button>
+          </div>
+          <button id="pa-setup">Réglages</button>
+        </div>
+
+        <div class="pa-panel" data-pa="adjust">
+          <p class="note" id="pa-a-instr"></p>
+          <div class="pa-row pa-total"><span>Erreur restante</span><b id="pa-a-total">—</b></div>
+          <div class="pa-row"><span>Hauteur</span><b id="pa-a-alt">—</b></div>
+          <div class="pa-gauge"><i></i><b id="pa-ga-alt"></b></div>
+          <p class="note" id="pa-a-alt-hint"></p>
+          <div class="pa-row"><span>Azimut</span><b id="pa-a-az">—</b></div>
+          <div class="pa-gauge"><i></i><b id="pa-ga-az"></b></div>
+          <p class="note" id="pa-a-az-hint"></p>
+          <p class="note" id="pa-a-note"></p>
+          <div class="button-pair">
+            <button id="pa-a-verify" class="btn-primary">Vérifier</button>
+            <button id="pa-a-back">Résultat</button>
+          </div>
+        </div>
+      </div>
     </div>
   </aside>
 </div>
+
+<style>
+/* Mise en station polaire */
+.pa-steps { display: flex; gap: 4px; font-size: 11px; color: var(--muted); }
+.pa-steps span { flex: 1; text-align: center; padding: 4px 2px; border-bottom: 2px solid var(--line, #333); }
+.pa-steps span.on { color: var(--text); border-color: var(--accent, #4aa3ff); }
+.pa-panel { display: none; flex-direction: column; gap: 8px; }
+.pa-panel.on { display: flex; }
+.pa-row { display: flex; justify-content: space-between; align-items: baseline; font-size: 13px; }
+.pa-row b { font: 500 15px var(--mono); }
+.pa-total b { font-size: 22px; }
+.pa-good { color: var(--good); } .pa-mid { color: #e93; } .pa-bad { color: var(--bad); }
+.pa-bar { height: 6px; background: var(--line, #333); border-radius: 3px; overflow: hidden; }
+.pa-bar div { height: 100%; width: 0; background: var(--accent, #4aa3ff); transition: width .3s; }
+.pa-gauge { position: relative; height: 10px; background: linear-gradient(90deg, var(--bad), #e93 35%, var(--good) 47%, var(--good) 53%, #e93 65%, var(--bad)); border-radius: 5px; opacity: .8; }
+.pa-gauge i { position: absolute; left: 50%; top: -2px; bottom: -2px; width: 1px; background: var(--text); }
+.pa-gauge b { position: absolute; left: 50%; top: -3px; width: 4px; height: 16px; margin-left: -2px; background: var(--text); border-radius: 2px; transition: left .3s; }
+#pa-chart { display: block; width: 100%; height: 100%; background: #0b0f14; }
+#pa-chart.hidden { display: none; }
+:root[data-theme="night"] #pa-chart { filter: url("#night-red"); }
+</style>
 
 <script src="/static/gain_badge.js"></script>
 <script>
@@ -294,7 +417,7 @@ let mountType = null;
 async function pollMount() {
   try {
     const s = await api('/status');
-    $('m8s-badge').className = 'badge connected'; $('m8s-badge').textContent = 'M8S';
+    $('m8s-badge').className = 'badge connected'; $('m8s-badge').textContent = 'Guideur';
     const alert = $('mount-alert');
     if (!s.connected) {
       alert.className = 'g-err'; alert.textContent = 'Monture non connectée : ' + (s.error || '');
@@ -314,7 +437,7 @@ async function pollMount() {
       alert.textContent = 'Proche du zénith : rotation de champ très rapide, guidage ALT-AZ déconseillé au-dessus de ~75°.';
     }
   } catch (e) {
-    $('m8s-badge').className = 'badge disconnected'; $('m8s-badge').textContent = 'M8S injoignable';
+    $('m8s-badge').className = 'badge disconnected'; $('m8s-badge').textContent = 'Guideur injoignable';
   }
 }
 async function pollTime() {
@@ -693,11 +816,12 @@ document.addEventListener('pointerdown', () => { if (focusOn) armFocusTimer(); }
 document.addEventListener('visibilitychange', () => { if (document.hidden && focusOn) setFocus(false); });
 
 // ====================================================== CAMÉRA DISTANTE --
+const PRESET_HOSTS = ['192.168.4.2', '192.168.4.3'];
 function applySource(host, camPort) {
   guideHost = host;
-  $('cam-source').value = host ? 'remote' : '';
+  $('cam-source').value = !host ? '' : PRESET_HOSTS.includes(host) ? host : 'remote';
   $('cam-host').value = host;
-  show($('cam-host-field'), !!host);
+  show($('cam-host-field'), !!host && !PRESET_HOSTS.includes(host));
   if (!host) return;
   CAM = `http://${location.hostname}:${camPort}`;
   CAM_WS = `ws://${location.hostname}:${camPort}`;
@@ -713,13 +837,195 @@ async function saveSource(host) {
   } catch (e) { msg($('cam-msg'), e.message, 'g-err'); }
 }
 $('cam-source').onchange = () => {
-  if ($('cam-source').value === 'remote') {
+  const v = $('cam-source').value;
+  if (v === 'remote') {
     show($('cam-host-field'), true);
     $('cam-host').focus();
-    if ($('cam-host').value) saveSource($('cam-host').value);
-  } else saveSource('');
+    if ($('cam-host').value && !PRESET_HOSTS.includes($('cam-host').value)) saveSource($('cam-host').value);
+  } else saveSource(v);
 };
 $('cam-host').onchange = () => saveSource($('cam-host').value.trim());
+
+
+// ============================================== MISE EN STATION POLAIRE --
+// Calculs et monture sur le guideur de la Multicam A7S de guidage
+// (guider/polar.py, routes /polar/*) ; cette page ne fait qu'afficher et
+// commander, comme pour la raquette. Pas de mise en station avec le M8S.
+let paState = null, paImgTimer = null, paImgUrl = null, paMissing = false;
+const paTabOn = () => document.body.dataset.tab === 'polar';
+const paFmt = v => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(1) + '′';
+const paCls = v => Math.abs(v) < 5 ? 'pa-good' : Math.abs(v) < 15 ? 'pa-mid' : 'pa-bad';
+async function polarPost(path, body) {
+  try { const r = await api('/polar/' + path, body || {}); msg($('pa-status'), ''); return r; }
+  catch (e) { msg($('pa-status'), e.message, 'g-err'); return {}; }
+}
+function paFillSettings(st) {
+  const mount = st.support === 'mount';
+  $('pa-support').value = st.support; $('pa-n').value = String(st.n_captures);
+  $('pa-travel').value = st.mount_travel_deg; $('pa-dir').value = st.mount_dir; $('pa-auto').checked = !!st.mount_auto;
+  $('pa-lat').value = st.lat; $('pa-lon').value = st.lon;
+  $('pa-mount-opts').style.display = mount ? 'flex' : 'none';
+  const step = ((mount ? st.mount_travel_deg : 14) / Math.max(1, st.n_captures - 1)).toFixed(1);
+  $('pa-instr').innerHTML = (mount ? [
+    'Visez une zone près du méridien, à mi-hauteur ou vers la Polaire, contrepoids en bas.',
+    'Bloquez l\'axe de déclinaison : seul l\'axe AD tourne pendant le cycle.',
+    st.mount_auto ? `Commencer : l'axe AD tourne seul de ${step}° ${st.mount_dir === 'e' ? 'vers l\'Est' : 'vers l\'Ouest'} entre les poses.`
+      : `Commencer, puis tournez l'axe AD d'environ ${step}° entre les poses (raquette).`,
+  ] : [
+    'Visez une zone près du méridien ou vers la Polaire.',
+    'Bloquez le tube : il ne doit plus bouger pendant le cycle.',
+    'Ramenez la table en début de course, puis Commencer.',
+  ]).map(t => `<li>${t}</li>`).join('');
+}
+async function paSetting(body) { const r = await polarPost('settings', body); if (r.settings) paFillSettings(r.settings); }
+$('pa-support').onchange = () => paSetting({ support: $('pa-support').value });
+$('pa-n').onchange = () => paSetting({ n_captures: +$('pa-n').value });
+$('pa-travel').onchange = () => paSetting({ mount_travel_deg: parseFloat($('pa-travel').value) });
+$('pa-dir').onchange = () => paSetting({ mount_dir: $('pa-dir').value });
+$('pa-auto').onchange = () => paSetting({ mount_auto: $('pa-auto').checked });
+$('pa-lat').onchange = $('pa-lon').onchange = () => paSetting({ lat: parseFloat($('pa-lat').value), lon: parseFloat($('pa-lon').value) });
+const paDo = (path, body) => () => polarPost(path, body).then(pollPolar);
+$('pa-start').onclick = paDo('start'); $('pa-again').onclick = paDo('start');
+$('pa-capture').onclick = paDo('capture'); $('pa-resume').onclick = paDo('auto');
+$('pa-cancel').onclick = paDo('cancel'); $('pa-goto').onclick = paDo('goto');
+$('pa-verify').onclick = paDo('verify'); $('pa-a-verify').onclick = paDo('verify');
+$('pa-setup').onclick = paDo('phase', { phase: 'setup' });
+$('pa-adjust').onclick = paDo('phase', { phase: 'adjust' });
+$('pa-a-back').onclick = paDo('phase', { phase: 'result' });
+
+// Vue centrale : carte du pôle (résultat), image annotée (réglage des vis),
+// sinon l'image de guidage habituelle.
+function paView(mode) {
+  const own = paTabOn() && (mode === 'chart' || mode === 'adjust');
+  show($('pa-chart'), paTabOn() && mode === 'chart');
+  show($('pa-image'), paTabOn() && mode === 'adjust');
+  if (own) { show($('g-preview'), false); show($('g-focus'), false); }
+  else { show($('g-preview'), !focusOn); show($('g-focus'), focusOn); }
+  if (paTabOn() && mode === 'adjust') { if (!paImgTimer) { paAdjustImage(); paImgTimer = setInterval(paAdjustImage, 1500); } }
+  else if (paImgTimer) { clearInterval(paImgTimer); paImgTimer = null; }
+}
+async function paAdjustImage() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch(API + '/polar/adjust.jpg', { cache: 'no-store' });
+    if (r.status !== 200) return;     // 204 : pas encore d'image résolue
+    const url = URL.createObjectURL(await r.blob());
+    $('pa-image').src = url;
+    if (paImgUrl) URL.revokeObjectURL(paImgUrl);
+    paImgUrl = url;
+  } catch { /* nouvel essai au tour suivant */ }
+}
+
+// Carte du pôle : N en haut, E à gauche (vue du ciel), échelle en minutes d'arc
+function drawPolarChart(s) {
+  const r = s.result;
+  const full = r && r.total_error_arcmin > 45 ? 90 : 60;
+  const sc = 90 / full, lat = s.site.lat * Math.PI / 180;
+  const pos = res => [-res.delta_az_arcmin * Math.cos(lat) * sc, -res.delta_alt_arcmin * sc];
+  const el = [];
+  for (const am of [5, 15, 30, 60, 90]) {
+    if (am > full) break;
+    el.push(`<circle r="${am * sc}" fill="none" stroke="#345" stroke-width="0.6"/>`,
+      `<text x="${am * sc * 0.71 + 1}" y="${-am * sc * 0.71}" font-size="5" fill="#567">${am}'</text>`);
+  }
+  el.push('<text x="0" y="-92" font-size="7" fill="#678" text-anchor="middle">N</text>',
+    '<text x="0" y="97" font-size="7" fill="#678" text-anchor="middle">S</text>',
+    '<text x="-95" y="2" font-size="7" fill="#678">E</text>', '<text x="89" y="2" font-size="7" fill="#678">O</text>');
+  const ha = s.polaris.ha_deg * Math.PI / 180, rho = s.polaris.rho_arcmin * sc;
+  el.push(`<circle r="${rho}" fill="none" stroke="#a83" stroke-width="0.5" stroke-dasharray="2 2"/>`);
+  if (rho < 95) el.push(`<circle cx="${rho * Math.sin(ha)}" cy="${-rho * Math.cos(ha)}" r="2.5" fill="#fd5"/>`,
+    `<text x="${rho * Math.sin(ha) + 4}" y="${-rho * Math.cos(ha) + 2}" font-size="5" fill="#fd5">Polaire</text>`);
+  el.push('<path d="M-6 0H6M0-6V6" stroke="#cdf" stroke-width="1"/>');   // pôle céleste vrai
+  for (const h of s.history || []) { const [x, y] = pos(h); el.push(`<circle cx="${x}" cy="${y}" r="2" fill="#566"/>`); }
+  if (r) {
+    const [x, y] = pos(r);
+    const col = r.total_error_arcmin < 5 ? '#4c6' : r.total_error_arcmin < 15 ? '#e93' : '#e55';
+    const cx = Math.max(-95, Math.min(95, x)), cy = Math.max(-95, Math.min(95, y));
+    el.push(`<line x1="${cx}" y1="${cy}" x2="0" y2="0" stroke="${col}" stroke-width="0.8" stroke-dasharray="3 2"/>`,
+      `<circle cx="${cx}" cy="${cy}" r="3.5" fill="${col}"/>`,
+      `<text x="${cx + 5}" y="${cy - 4}" font-size="6" fill="${col}">axe ${s.support === 'mount' ? 'AD' : 'table'}</text>`);
+  }
+  $('pa-chart').innerHTML = el.join('');
+}
+function paGauge(id, am) { $(id).style.left = `${50 + Math.max(-1, Math.min(1, am / 20)) * 50}%`; }
+function paSet(id, v) { $(id).textContent = paFmt(v); $(id).className = paCls(v); }
+
+function renderPolar(s) {
+  const prev = paState; paState = s;
+  const ph = s.phase === 'verify' ? 'capturing' : s.phase;
+  document.querySelectorAll('.pa-panel').forEach(p => p.classList.toggle('on', p.dataset.pa === ph));
+  document.querySelectorAll('#pa-steps span').forEach(e => e.classList.toggle('on', e.dataset.p === ph));
+  if (!prev) paFillSettings(s.settings);
+  paView(ph === 'result' ? 'chart' : ph === 'adjust' ? 'adjust' : '');
+  if (ph === 'result') drawPolarChart(s);
+  $('pa-site').textContent = `Lieu du calcul : ${s.site.lat.toFixed(3)}° N, ${s.site.lon.toFixed(3)}° E (${s.site.source}) · ${s.utc.replace('T', ' ').slice(0, 19)} UTC · focale guide ${s.focal_mm} mm`;
+  const mount = s.support === 'mount';
+  if (ph === 'capturing') {
+    $('pa-cap-title').textContent = `${s.is_verify ? 'Vérification' : 'Pose'} ${Math.min(s.done + 1, s.n_captures)} / ${s.n_captures}`;
+    $('pa-cap-bar').style.width = `${100 * s.done / s.n_captures}%`;
+    const a = s.auto;
+    $('pa-cap-instr').textContent = a.enabled
+      ? (a.stage === 'rotation' ? `Rotation de l'axe AD : ${a.progress_deg.toFixed(1)}° / ${s.step_deg}°`
+        : a.running ? 'Pose et résolution…' : 'Cycle automatique arrêté : Reprendre, ou Annuler.')
+      : mount ? (s.done === 0 ? 'Axe de déclinaison bloqué, capturez.' : `Tournez l'axe AD d'environ ${s.step_deg}° (raquette) puis capturez.`)
+      : s.done === 0 ? 'Table en début de course, tube bloqué.' : `Laissez tourner la table d'environ ${s.step_deg}° puis capturez.`;
+    show($('pa-capture'), !a.enabled);
+    show($('pa-resume'), a.enabled && !a.running && !s.solving);
+    $('pa-capture').disabled = s.solving;
+    const ls = s.last_solve;
+    if (s.solving) msg($('pa-cap-solve'), 'Résolution Skyshot en cours…');
+    else if (s.error) msg($('pa-cap-solve'), s.error, 'g-err');
+    else msg($('pa-cap-solve'), ls && ls.solved ? `Dernière résolution en ${ls.solve_s} s (${ls.n_matches} étoiles, champ ${(ls.field_deg || 0).toFixed(2)}°)` : '');
+    $('pa-cap-list').innerHTML = s.captures.map((c, i) => `<li>#${i + 1} AD ${c.ra.toFixed(3)}° Déc ${c.dec.toFixed(3)}°</li>`).join('');
+  }
+  if (ph === 'result' && s.result) {
+    const r = s.result;
+    $('pa-total').textContent = `${r.total_error_arcmin.toFixed(1)}′`; $('pa-total').className = paCls(r.total_error_arcmin);
+    paSet('pa-dalt', r.delta_alt_arcmin); paSet('pa-daz', r.delta_az_arcmin);
+    $('pa-alt-hint').textContent = Math.abs(r.delta_alt_arcmin) < 1 ? '✓ OK' : r.alt_hint;
+    $('pa-az-hint').textContent = Math.abs(r.delta_az_arcmin) < 1 ? '✓ OK' : r.az_hint;
+    $('pa-res-note').textContent = `${r.n_captures} poses` + (r.residual_rms_arcsec != null ? ` · résidu ${r.residual_rms_arcsec.toFixed(0)}″` : '') +
+      (r.outliers_indices && r.outliers_indices.length ? ` · poses douteuses : ${r.outliers_indices.map(i => '#' + (i + 1)).join(', ')}` : '');
+    const g = s.geometry, gt = s.goto;
+    show($('pa-goto'), gt.available);
+    $('pa-goto').disabled = gt.state === 'running';
+    $('pa-goto').textContent = gt.state === 'running' ? 'GoTo Polaire en cours…' : 'GoTo Polaire';
+    $('pa-geo').textContent = (g ? (g.ok
+        ? `Champ favorable au réglage sur l'image (vis de hauteur ${Math.round(g.alt * 100)} %, d'azimut ${Math.round(g.az * 100)} %).`
+        : `⚠ Champ défavorable : ${g.alt < g.az ? 'la vis de hauteur' : 'la vis d\'azimut'} n'y déplace presque pas les étoiles. ` +
+          (gt.available ? 'GoTo Polaire d\'abord.' : 'Prochain cycle : visez le méridien ou la Polaire, loin de l\'horizon Est/Ouest et du zénith.'))
+      : '') + (gt.state === 'done' ? ' GoTo Polaire terminé.' : gt.state && gt.state !== 'running' ? ` ⚠ GoTo ${gt.state}` : '');
+  }
+  if (ph === 'adjust') {
+    const a = s.adjust || {};
+    $('pa-a-instr').textContent = a.blocked
+      ? `⚠ ${a.error}. ` + (mount ? 'Revenez au Résultat et faites GoTo Polaire.' : 'Refaites un cycle en visant le méridien ou la Polaire.')
+      : !a.ref ? (a.error ? `⚠ ${a.error} — nouvel essai…` : 'Image de référence en cours : ne touchez pas encore aux vis.')
+      : 'Tournez les vis : flèches et valeurs suivent chaque image résolue. Amenez l\'étoile cerclée dans la cible.';
+    if (a.ref) {
+      $('pa-a-total').textContent = `${a.total_arcmin.toFixed(1)}′`; $('pa-a-total').className = paCls(a.total_arcmin);
+      paSet('pa-a-alt', a.delta_alt_arcmin); paSet('pa-a-az', a.delta_az_arcmin);
+      $('pa-a-alt-hint').textContent = Math.abs(a.delta_alt_arcmin) < 1 ? '✓ OK' : a.alt_hint;
+      $('pa-a-az-hint').textContent = Math.abs(a.delta_az_arcmin) < 1 ? '✓ OK' : a.az_hint;
+      paGauge('pa-ga-alt', a.delta_alt_arcmin); paGauge('pa-ga-az', a.delta_az_arcmin);
+    }
+    const trk = { stopped: ' · suivi de la monture coupé (rétabli en sortant)', manual: ' · ⚠ coupez le suivi de la monture', off: '' }[a.tracking] || '';
+    $('pa-a-note').textContent = (a.ref ? `${a.solves} images résolues · ${a.cycle_s} s par image · tourné : hauteur ${a.turned_alt_arcmin}′, azimut ${a.turned_az_arcmin}′` : '') +
+      (a.ref && a.error ? ` · ⚠ ${a.error}` : '') + trk + (mount ? '' : ' · table à l\'arrêt');
+  }
+}
+async function pollPolar() {
+  if (!paTabOn()) { paView(''); return; }
+  try { renderPolar(await api('/polar/status')); paMissing = false; }
+  catch (e) {
+    paView('');
+    if (!paMissing) msg($('pa-status'), /404|Not Found/.test(e.message)
+      ? 'Mise en station disponible avec la Multicam A7S de guidage seulement (pas avec le M8S).' : e.message, 'g-err');
+    paMissing = /404|Not Found/.test(e.message);
+  }
+}
+new MutationObserver(pollPolar).observe(document.body, { attributes: true, attributeFilter: ['data-tab'] });
+setInterval(() => { if (!document.hidden && paTabOn()) pollPolar(); }, 1000);
 
 // Heure : ui_shell met cette carte (et la caméra guide distante) à l'heure
 // du navigateur, puis le M8S se recale sur la carte reliée à lui en USB.

@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+"""Wi-Fi of a Multicam A7S in the guiding-camera role (service minicam-guide-wifi).
+
+wlan0 stays out of NetworkManager (network/multicam-ap/90-multicam-ap.conf),
+as in the main-camera role where hostapd owns it. Here:
+
+1. join MULTICAM, the access point of the main camera, with the fixed address
+   192.168.4.3 (its DHCP range is .10-.100, the M8S is .2): the main camera's
+   Guidage page reaches this board there (relay of its ports 8080 and 8001);
+2. MULTICAM not found within JOIN_S: open our own access point MULTICAM-GUIDE
+   (192.168.5.1, DHCP .10-.100, same key) to stay reachable from a phone;
+3. while on our own access point with no station on it, every RETRY_S try
+   MULTICAM again (a phone connected to MULTICAM-GUIDE is never cut off);
+4. MULTICAM lost for LOST_S: back to 1.
+
+Runs as root. Only standard tools: wpa_supplicant, hostapd, dnsmasq, ip, iw.
+"""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+IF = "wlan0"
+CLIENT_ADDR = "192.168.4.3/24"
+AP_ADDR = "192.168.5.1/24"
+WPA_CONF = "/etc/minicam/guide-wpa.conf"
+AP_CONF = "/etc/hostapd/multicam-guide.conf"
+JOIN_S = 60          # first attempt (boot: the main camera may start later)
+REJOIN_S = 25        # later attempts from our own access point
+RETRY_S = 120        # interval between attempts while alone on our access point
+LOST_S = 30
+CHECK_S = 5
+
+procs: dict[str, subprocess.Popen] = {}
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def run(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(args, capture_output=True, text=True)
+
+
+def stop(name: str) -> None:
+    p = procs.pop(name, None)
+    if p and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+def stop_all() -> None:
+    for n in list(procs):
+        stop(n)
+    run("ip", "addr", "flush", "dev", IF)
+
+
+def wpa_state() -> str:
+    out = run("wpa_cli", "-p", "/run/minicam-guide-wpa", "-i", IF, "status").stdout
+    for line in out.splitlines():
+        if line.startswith("wpa_state="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def try_client(wait_s: float) -> bool:
+    stop_all()
+    run("ip", "link", "set", IF, "up")
+    procs["wpa"] = subprocess.Popen(["wpa_supplicant", "-i", IF, "-c", WPA_CONF, "-D", "nl80211"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        time.sleep(1)
+        if wpa_state() == "COMPLETED":
+            run("ip", "addr", "replace", CLIENT_ADDR, "dev", IF)
+            log(f"MULTICAM joint, {CLIENT_ADDR}")
+            return True
+    stop("wpa")
+    return False
+
+
+def client_loop() -> None:
+    """Stay on MULTICAM until it is lost for LOST_S."""
+    lost = None
+    while True:
+        time.sleep(CHECK_S)
+        if procs["wpa"].poll() is not None:
+            log("wpa_supplicant arrêté")
+            return
+        if wpa_state() == "COMPLETED":
+            lost = None
+            run("ip", "addr", "replace", CLIENT_ADDR, "dev", IF)   # gardée après une réassociation
+        elif lost is None:
+            lost = time.monotonic()
+        elif time.monotonic() - lost > LOST_S:
+            log("MULTICAM perdu")
+            return
+
+
+def start_ap() -> None:
+    stop_all()
+    run("ip", "link", "set", IF, "up")
+    run("ip", "addr", "replace", AP_ADDR, "dev", IF)
+    procs["ap"] = subprocess.Popen(["hostapd", AP_CONF], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    procs["dhcp"] = subprocess.Popen([
+        "dnsmasq", "--conf-file=/dev/null", "--keep-in-foreground", f"--interface={IF}", "--bind-dynamic",
+        "--except-interface=lo", "--dhcp-range=192.168.5.10,192.168.5.100,1h",
+        "--dhcp-leasefile=/var/lib/misc/multicam-guide-dhcp.leases",
+        "--pid-file=/run/multicam-guide-dhcp.pid"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    log(f"point d'accès MULTICAM-GUIDE ouvert, {AP_ADDR}")
+
+
+def ap_has_stations() -> bool:
+    return "Station" in run("iw", "dev", IF, "station", "dump").stdout
+
+
+def main() -> None:
+    signal.signal(signal.SIGTERM, lambda *_: (stop_all(), sys.exit(0)))
+    wait = JOIN_S
+    while True:
+        if try_client(wait):
+            client_loop()
+            wait = JOIN_S
+            continue
+        log("MULTICAM introuvable")
+        start_ap()
+        # alone on our access point: try MULTICAM again from time to time
+        while True:
+            time.sleep(RETRY_S)
+            if procs.get("ap") is None or procs["ap"].poll() is not None:
+                log("hostapd arrêté : relancé")
+                start_ap()
+                continue
+            if not ap_has_stations():
+                break
+        wait = REJOIN_S
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0:
+        sys.exit("minicam-guide-wifi : à lancer en root (service minicam-guide-wifi)")
+    try:
+        main()
+    finally:
+        stop_all()

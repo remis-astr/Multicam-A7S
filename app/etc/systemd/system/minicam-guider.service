@@ -1,0 +1,20 @@
+[Unit]
+Description=Multicam guider (guiding-camera role): OnStep over USB, plate solving, autoguiding, API on port 8080
+After=network.target minicam-api.service minicam-platesolve.socket
+Wants=minicam-api.service
+
+[Service]
+Type=simple
+User=radxa
+# USB serial of the mount (FYSETC E4: CH340 /dev/ttyUSB*, OnStep Pro V5: /dev/ttyACM*)
+SupplementaryGroups=dialout
+WorkingDirectory=/opt/minicam/guider
+Environment=PYTHONPATH=/opt/minicam/src:/opt/minicam/guider
+ExecStart=/usr/bin/python3 -m uvicorn main:app --host 0.0.0.0 --port 8080 --no-access-log
+Restart=on-failure
+RestartSec=5
+MemoryMax=800M
+SyslogIdentifier=minicam-guider
+
+[Install]
+WantedBy=multi-user.target

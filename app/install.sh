@@ -26,11 +26,22 @@ install -m 755 system/minicam-platesolve-index /usr/local/sbin/minicam-platesolv
 install -m 644 etc/systemd/system/minicam-platesolve.socket /etc/systemd/system/
 install -m 644 etc/systemd/system/minicam-platesolve.service /etc/systemd/system/
 install -m 644 etc/systemd/system/minicam-api.service /etc/systemd/system/
-# Limited root rights for the service: poweroff, clock, sensor overlay and orientation, guiding relay (sudo), LED (udev).
+# Limited root rights for the service: poweroff, clock, sensor overlay and orientation, guiding relay, role (sudo), LED (udev).
 install -m 755 system/minicam-settime /usr/local/sbin/minicam-settime
 install -m 755 system/minicam-select-sensor /usr/local/sbin/minicam-select-sensor
 install -m 755 system/minicam-sensor-flip /usr/local/sbin/minicam-sensor-flip
 install -m 755 system/minicam-guide-relay /usr/local/sbin/minicam-guide-relay
+# Guiding-camera role (page Système, minicam-role): guider on port 8080 (OnStep
+# over USB serial: pyserial), Wi-Fi client of MULTICAM or own access point.
+# The role itself is left as it is: main camera unless chosen.
+install -m 755 system/minicam-role /usr/local/sbin/minicam-role
+install -m 755 system/minicam-guide-wifi /usr/local/sbin/minicam-guide-wifi
+install -d /etc/minicam
+install -m 600 system/guide/guide-wpa.conf /etc/minicam/guide-wpa.conf
+install -m 600 system/guide/multicam-guide.conf /etc/hostapd/multicam-guide.conf
+install -m 644 etc/systemd/system/minicam-guider.service /etc/systemd/system/
+install -m 644 etc/systemd/system/minicam-guide-wifi.service /etc/systemd/system/
+apt-get install -y python3-serial >/dev/null 2>&1 || echo "pyserial absent : pas de rôle caméra de guidage"
 # nft for the guiding relay (service nftables left disabled: its default file flushes the ruleset).
 apt-get install -y nftables >/dev/null 2>&1 || echo "nftables absent : pas de relais de guidage"
 visudo -cf system/minicam.sudoers
@@ -56,3 +67,4 @@ if [ -x /opt/minicam/native/platesolve/minicam-platesolve ]; then
 	systemctl try-restart minicam-platesolve.service
 fi
 systemctl restart minicam-api.service
+systemctl try-restart minicam-guider.service

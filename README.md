@@ -24,6 +24,10 @@ Mise à jour du 25 octobre : traitements du **Live Stack** sur la carte (débrui
 l'affichage, compression HDR en étirement manuel.
 Mise à jour du 26 octobre : **Lucky Stack** débruité et accentué par réseaux appris sur le NPU de la
 carte ; recadrage de l'empilement du Live Stack ; **bascule LCG/HCG automatique de l'IMX327**.
+Mise à jour du 14 décembre : plate solving de Rpicamera3 (Live Stack, allsky) ; une seconde A7S
+peut servir de **caméra de guidage** à la place du M8S (OnStep en USB, Wi-Fi 5 GHz), avec la
+**mise en station polaire** pilotée depuis la caméra principale : écrit et vérifié sans ciel ni
+monture, essais à la réception de la nouvelle carte.
 
 ---
 
@@ -576,6 +580,54 @@ Sur la carte, IMX327 en RAW 12 bits :
   canal 149 : sur le 36, le bloc 36–48 partagé avec une box sur le canal 48
   faisait tomber le M8S (puce BCM4335) à 0,6–2 Mo/s, contre 12 Mo/s sur le
   149 (en France, bande à 25 mW).
+- **Multicam A7S en caméra de guidage** (14/12/2026, sans monture ni ciel :
+  à essayer sur la nouvelle carte) : un seul programme, deux rôles choisis
+  dans la page Système (`minicam-role`, sudo).
+  - *Caméra principale* : comme avant, point d'accès `MULTICAM` ; page
+    Guidage, « Caméra guide » = cette carte, **M8S (192.168.4.2)**, **Multicam
+    A7S de guidage (192.168.4.3)** ou une autre adresse (même relais 8080 /
+    8001).
+  - *Caméra de guidage* : le guideur du M8S (`m8s-ctrl`, commit `f2f7e62`,
+    copié dans `app/opt/minicam/guider/`, même API) tourne dans le service
+    `minicam-guider` (port 8080) : OnStep en USB série (FYSETC E4 `ch341`
+    `/dev/ttyUSB*`, OnStep Pro V5 `cdc-acm` `/dev/ttyACM*`, port et débit
+    détectés, EQ ou ALT-AZ lu sur `:GU#`, une calibration par famille),
+    trames de la caméra de cette carte lues en boucle locale
+    (`/guide/frame`, 0,14 s en 1080p), plate solving par **Skyshot** au lieu
+    d'ASTAP (échelle tirée de la focale guide, puis position de la monture ;
+    sinon échelle seule, puis aveugle), état dans `/var/lib/minicam/guider`.
+    Wi-Fi (`minicam-guide-wifi`) : client de `MULTICAM` en 192.168.4.3 ; sans
+    lui au bout d'une minute, point d'accès `MULTICAM-GUIDE` (192.168.5.1,
+    même mot de passe), et nouvel essai de `MULTICAM` toutes les 2 min tant
+    qu'aucun téléphone n'y est connecté.
+  - Vérifié sur la carte actuelle (rôle laissé « principale ») : guideur
+    démarré, absence de monture signalée, plate solve de bout en bout
+    (trame, préparation, Skyshot), calibration et guidage en ciel simulé.
+    `/guide/frame` de l'A7S livrait des pixels 16 bits sous des en-têtes de
+    RAW packé : en-tête `X-Format: u16le` ajouté, compris par le guideur.
+    Pas encore essayés : liaison série avec l'E4 et la Pro V5, Wi-Fi client et
+    point d'accès de secours, guidage sous le ciel.
+  - *Mise en station polaire* (onglet « Polaire » de la page Guidage de la
+    caméra principale, relais 8080 ; pas avec le M8S) : portée de
+    Rpicamera3 (`polar_align.py` inchangé, `guider/polar.py`). Monture
+    équatoriale ou table équatoriale, 3 à 6 poses entre lesquelles l'axe AD
+    tourne (seul par OnStep, boucle fermée sur l'AD lue, ou à la raquette) ;
+    chaque pose est une trame de la caméra guide résolue par Skyshot, ramenée
+    aux coordonnées de la date (pôle vrai). L'axe du cercle décrit donne
+    l'écart en hauteur et en azimut (carte du pôle) ; puis réglage sur
+    l'image : suivi coupé, plate solving en boucle, flèches et cible sur
+    l'image annotée, rotation des vis mesurée sur le déplacement du champ ;
+    GoTo Polaire si le champ s'y prête mal. Lieu lu sur la monture
+    (`:Gt#`/`:Gg#`), sinon celui des réglages. Pas de réglage par IMU (l'A7S
+    n'en a pas). Exclusion mutuelle avec le guidage, l'alignement et la
+    mesure des axes. Vérifié sans ciel : erreur simulée de +20′/−12′
+    retrouvée exactement (3 et 5 poses), WCS Skyshot identique à astropy à
+    3″ près, API de bout en bout (poses non résolues en intérieur, absence
+    de monture signalée).
+  - Installation de la carte de guidage : comme une caméra principale
+    (`network/multicam-ap/install.sh` puis `app/install.sh`, index Skyshot
+    par `minicam-platesolve-index`), puis rôle « Caméra de guidage » dans
+    la page Système.
 
 ---
 

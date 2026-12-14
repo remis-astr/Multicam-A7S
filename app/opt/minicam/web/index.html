@@ -382,6 +382,18 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
         <p class="note">Cubie A7S : le capteur est fixé au démarrage. La carte s'éteint ; attendez l'extinction de la LED, coupez l'alimentation, branchez la caméra choisie, puis rallumez. Multicam reconnaît ensuite le capteur seul.</p>
         <div id="sensor-status" class="sys-status"></div>
 
+        <div class="group-title">Rôle de la carte</div>
+        <div class="field">
+          <label for="role-select">Rôle</label>
+          <select id="role-select">
+            <option value="main">Caméra principale</option>
+            <option value="guide">Caméra de guidage (OnStep en USB)</option>
+          </select>
+        </div>
+        <button id="btn-role-apply" class="btn-warning">Changer de rôle</button>
+        <p class="note">Caméra principale : point d'accès MULTICAM ; guidage par le M8S ou par une Multicam A7S de guidage (page Guidage, « Caméra guide »). Caméra de guidage : cette carte pilote OnStep en USB (FYSETC E4 ou OnStep Pro V5, EQ ou ALT-AZ) comme le M8S et rejoint le Wi-Fi MULTICAM de la caméra principale en 192.168.4.3 ; sans MULTICAM, elle ouvre son propre point d'accès MULTICAM-GUIDE (même mot de passe, page sur http://192.168.5.1:8000). Le Wi-Fi change aussitôt : reconnectez le téléphone au bon réseau.</p>
+        <div id="role-status" class="sys-status"></div>
+
         <div class="group-title">Alimentation</div>
         <div class="button-pair">
           <button id="btn-reboot" hidden>Redémarrer</button>

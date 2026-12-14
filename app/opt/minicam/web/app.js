@@ -708,6 +708,52 @@ elBtnSensorApply.addEventListener('click', async () => {
 
 _sensorRefresh();
 
+// --- Rôle (caméra principale / caméra de guidage) ---
+
+const elRoleSelect = document.getElementById('role-select');
+const elBtnRoleApply = document.getElementById('btn-role-apply');
+const elRoleStatus = document.getElementById('role-status');
+let roleNow = 'main';
+
+async function _roleRefresh() {
+  try {
+    const j = await (await fetch('/system/role')).json();
+    roleNow = j.role;
+    elRoleSelect.value = j.role;
+    const ports = j.serial_ports?.length ? j.serial_ports.join(', ') : 'aucun';
+    elRoleStatus.textContent = j.role === 'guide'
+      ? `Caméra de guidage — guideur ${j.guider_running ? 'en marche (port 8080)' : 'arrêté'} ; ports série : ${ports}`
+        + (j.detail ? ` — ${j.detail}` : '')
+      : `Caméra principale${j.available ? '' : ` — rôle guidage indisponible : ${j.detail}`}`;
+    elBtnRoleApply.disabled = !j.available && j.role === 'main';
+  } catch (_) {}
+}
+
+elBtnRoleApply.addEventListener('click', async () => {
+  const role = elRoleSelect.value;
+  if (role === roleNow) { elRoleStatus.textContent = 'Déjà dans ce rôle.'; return; }
+  const txt = role === 'guide'
+    ? 'Passer en caméra de guidage ?\nLe point d\'accès MULTICAM de cette carte se ferme : elle rejoint celui de la caméra principale (192.168.4.3), ou ouvre MULTICAM-GUIDE (http://192.168.5.1:8000) si elle ne le trouve pas.'
+    : 'Repasser en caméra principale ?\nLe guideur s\'arrête et cette carte rouvre son point d\'accès MULTICAM (http://192.168.4.1:8000).';
+  if (!confirm(txt)) return;
+  elBtnRoleApply.disabled = true;
+  try {
+    const r = await fetch('/system/role', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ role }),
+    });
+    const j = await r.json();
+    elRoleStatus.textContent = j.ok
+      ? `Rôle changé. Wi-Fi : ${j.wifi}. Reconnectez le téléphone à ce réseau.`
+      : `Erreur : ${j.detail}`;
+    if (!j.ok) elBtnRoleApply.disabled = false;
+  } catch (e) {
+    elRoleStatus.textContent = `Erreur : ${e}`;
+    elBtnRoleApply.disabled = false;
+  }
+});
+
+_roleRefresh();
+
 // --- Timelapse ---
 
 const elTlMode       = document.getElementById('tl-mode');

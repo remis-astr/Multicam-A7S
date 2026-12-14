@@ -18,6 +18,7 @@ import logging
 import subprocess
 import time
 
+import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -57,7 +58,10 @@ async def guide_frame(request: Request) -> Response:
         # les premiers (width*bits/8) portent des pixels (padding éventuel).
         "X-Width": str(width),
         "X-Height": str(height),
-        "X-Stride": str(raw.shape[1]),
+        "X-Stride": str(raw.shape[1] * raw.itemsize),   # octets par ligne
+        # A7S : pixels déjà dépaquetés, uint16 petit-boutiste (la Minicam du Pi
+        # livrait le RAW packé, X-Format absent)
+        "X-Format": "u16le" if raw.dtype == np.uint16 else "packed",
         "X-Bits": str(camera.raw_bits),
         "X-Bayer": camera.bayer_pattern,
         "X-Raw-Mode": camera.raw_mode,
@@ -70,7 +74,7 @@ async def guide_frame(request: Request) -> Response:
         "X-Sensor-Timestamp-Ns": str(meta.get("SensorTimestamp", 0)),
         "X-Wall-Time": f"{time.time():.3f}",
     }
-    return Response(content=raw.tobytes(), media_type="application/octet-stream", headers=headers)
+    return Response(content=np.ascontiguousarray(raw).tobytes(), media_type="application/octet-stream", headers=headers)
 
 
 # Caméra de guidage vue par la page guidage.html : « » = cette carte (le M8S
