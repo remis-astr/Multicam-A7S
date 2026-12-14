@@ -7,51 +7,105 @@
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px system-ui, sans-serif; color: #ccc; }
   canvas { display: block; }
   #panel { position: fixed; top: 8px; left: 8px; background: rgba(20,20,20,.85); padding: 8px 10px; border-radius: 6px;
-           display: grid; grid-template-columns: auto 160px 48px; gap: 4px 8px; align-items: center; }
+           display: grid; grid-template-columns: auto 160px 48px; gap: 4px 8px; align-items: center;
+           max-height: calc(100vh - 32px); overflow-y: auto; }
   #panel.hidden { display: none; }
-  #panel button { grid-column: span 3; }
-  .hint { grid-column: span 3; opacity: .7; font-size: 11px; max-width: 260px; }
+  #panel .row { display: contents; }
+  #panel .row.off { display: none; }
+  #panel button, #panel select { grid-column: span 3; }
+  #panel h4 { grid-column: span 3; margin: 6px 0 0; font-size: 12px; font-weight: 600; color: #eee; }
+  .hint { grid-column: span 3; opacity: .7; font-size: 11px; max-width: 300px; }
+  .hint summary { cursor: pointer; }
+  #status { grid-column: span 3; font: 11px ui-monospace, monospace; color: #9c9; }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
 <div id="panel">
-  <label>Diamètre (px)</label><input id="size" type="range" min="10" max="400" value="80"><span id="size-v"></span>
-  <label>Vitesse (px/s)</label><input id="speed" type="range" min="0" max="200" value="10"><span id="speed-v"></span>
-  <label>Direction (°)</label><input id="dir" type="range" min="0" max="359" value="30"><span id="dir-v"></span>
-  <label>Agitation (px)</label><input id="jitter" type="range" min="0" max="20" value="1"><span id="jitter-v"></span>
-  <label>Déformation (px)</label><input id="warp" type="range" min="0" max="15" value="0"><span id="warp-v"></span>
-  <label>Taille des cellules (%)</label><input id="cell" type="range" min="10" max="100" value="35"><span id="cell-v"></span>
-  <label>Luminosité</label><input id="lum" type="range" min="10" max="255" value="230"><span id="lum-v"></span>
-  <label>Bandes</label><input id="bands" type="checkbox" checked><span></span>
+  <select id="obj">
+    <option value="jupiter">Jupiter (Hubble)</option>
+    <option value="saturn">Saturne (Hubble)</option>
+    <option value="moon">Lune, premier quartier (disque entier)</option>
+    <option value="moonsurf">Lune, surface (Clavius, Tycho, terminateur)</option>
+    <option value="synth">Disque synthétique à bandes</option>
+  </select>
+  <div class="row" id="row-size"><label>Diamètre (px)</label><input id="size" type="range" min="10" max="800" value="80"><span id="size-v"></span></div>
+  <div class="row" id="row-zoom"><label>Échelle (%)</label><input id="zoom" type="range" min="50" max="300" value="150"><span id="zoom-v"></span></div>
+  <div class="row"><label>Vitesse (px/s)</label><input id="speed" type="range" min="0" max="200" value="10"><span id="speed-v"></span></div>
+  <div class="row"><label>Direction (°)</label><input id="dir" type="range" min="0" max="359" value="30"><span id="dir-v"></span></div>
+  <div class="row"><label>Luminosité</label><input id="lum" type="range" min="10" max="255" value="230"><span id="lum-v"></span></div>
+  <div class="row" id="row-bands"><label>Bandes</label><input id="bands" type="checkbox" checked><span></span></div>
+
+  <h4>Turbulence</h4>
+  <div class="row"><label>Agitation (px)</label><input id="jitter" type="range" min="0" max="20" value="1"><span id="jitter-v"></span></div>
+  <div class="row"><label>Fréquence agitation (Hz)</label><input id="jfreq" type="range" min="1" max="30" value="15"><span id="jfreq-v"></span></div>
+  <div class="row"><label>Déformation (px)</label><input id="warp" type="range" min="0" max="15" value="0"><span id="warp-v"></span></div>
+  <div class="row"><label>Taille des cellules (%)</label><input id="cell" type="range" min="10" max="100" value="35"><span id="cell-v"></span></div>
+  <div class="row"><label>Flou permanent (px)</label><input id="blurmin" type="range" min="0" max="5" step="0.1" value="0.3"><span id="blurmin-v"></span></div>
+  <div class="row"><label>Flou au pire (px)</label><input id="blurmax" type="range" min="0" max="12" step="0.1" value="3"><span id="blurmax-v"></span></div>
+  <div class="row"><label>Période du cycle (s)</label><input id="period" type="range" min="0.2" max="10" step="0.1" value="2"><span id="period-v"></span></div>
+  <div class="row"><label>Part de hasard (%)</label><input id="rand" type="range" min="0" max="100" value="40"><span id="rand-v"></span></div>
+  <div class="row"><label>Moments nets (%)</label><input id="calm" type="range" min="0" max="80" value="20"><span id="calm-v"></span></div>
+  <div class="row"><label>Scintillation (%)</label><input id="scint" type="range" min="0" max="30" value="0"><span id="scint-v"></span></div>
+  <div class="row"><label title="Agitation et déformation grossissent avec le flou">Tout suit le cycle</label><input id="couple" type="checkbox" checked><span></span></div>
+
   <button id="pause">Pause (Espace)</button>
   <button id="center">Recentrer (C)</button>
   <button id="fs">Plein écran (F)</button>
-  <div class="hint">Agitation : tout le disque bouge d'un bloc. Déformation : les détails bougent
-    chacun de leur côté (cellules de turbulence, en % du rayon), le disque se tord, comme sous un
-    mauvais seeing : c'est elle que le Lucky Stack redresse. La planète rebondit sur les bords de l'écran. Flèches : déplacer d'un coup de 40 px
-    (saut brusque, pour tester le rattrapage au bord). H : masquer ce panneau. Réglages gardés par le navigateur.</div>
+  <div id="status"></div>
+  <details class="hint"><summary>Aide</summary>Agitation : tout l'objet bouge d'un bloc (tip-tilt), au rythme choisi. Déformation : les détails
+    bougent chacun de leur côté (cellules de turbulence, en % du rayon ; surface lunaire : en % de 300 px),
+    l'objet se tord : c'est elle que le Lucky Stack redresse. Flou : il passe du permanent au pire suivant un cycle
+    (période, part de hasard) ; « moments nets » : part du cycle où le seeing est au meilleur, les images que le
+    tri doit garder. Si « tout suit le cycle » est coché, agitation et déformation grossissent avec le flou (×0,25 à ×1).
+    L'objet rebondit sur les bords de l'écran (la surface lunaire, plus grande que l'écran, va et vient en le couvrant).
+    Flèches : saut de 40 px. H : masquer ce panneau. Réglages gardés par le navigateur.<br>
+    Images : Jupiter NASA/ESA/A. Simon/M. H. Wong (OPAL 2024), Saturne NASA/ESA/E. Karkoschka (2004),
+    Lune NASA Goddard SVS (LRO), domaine public.</details>
 </div>
+<script src="planet_drift_images.js"></script>
 <script>
 const c = document.getElementById('c');
 let g = c.getContext('2d');
 const $ = (id) => document.getElementById(id);
-const ids = ['size', 'speed', 'dir', 'jitter', 'warp', 'cell', 'lum'];
+const ids = ['size', 'zoom', 'speed', 'dir', 'lum', 'jitter', 'jfreq', 'warp', 'cell',
+             'blurmin', 'blurmax', 'period', 'rand', 'calm', 'scint'];
+const checks = ['bands', 'couple'];
+const hasImages = typeof PLANET_IMAGES === 'object';
 try {
   const saved = JSON.parse(localStorage.getItem('planet_drift') || '{}');
   for (const k of ids) if (saved[k] != null) $(k).value = saved[k];
-  if (saved.bands != null) $('bands').checked = saved.bands;
+  for (const k of checks) if (saved[k] != null) $(k).checked = saved[k];
+  if (saved.obj) $('obj').value = saved.obj;
 } catch (e) {}
+if (!hasImages) $('obj').value = 'synth';
 const save = () => {
-  const o = { bands: $('bands').checked };
+  const o = { obj: $('obj').value };
   for (const k of ids) o[k] = +$(k).value;
+  for (const k of checks) o[k] = $(k).checked;
   try { localStorage.setItem('planet_drift', JSON.stringify(o)); } catch (e) {}
 };
 for (const k of ids) {
   const show = () => { $(k + '-v').textContent = $(k).value; save(); };
   $(k).addEventListener('input', show); show();
 }
-$('bands').addEventListener('change', () => { srcKey = ''; save(); });
+for (const k of checks) $(k).addEventListener('change', save);
+function objChanged() {
+  const o = $('obj').value;
+  $('row-size').classList.toggle('off', o === 'moonsurf');
+  $('row-zoom').classList.toggle('off', o !== 'moonsurf');
+  $('row-bands').classList.toggle('off', o !== 'synth');
+  save();
+}
+$('obj').addEventListener('change', objChanged); objChanged();
+
+// Images (données base64 : le canevas qui les dessine reste lisible, même en file://)
+const imgs = {};
+if (hasImages) for (const [k, v] of Object.entries(PLANET_IMAGES)) {
+  const im = new Image();
+  im.onload = () => { imgs[k] = { im, disc: v.disc }; srcKey = ''; };
+  im.src = v.src;
+}
 
 let W, H, x, y, paused = false;
 function resize() {
@@ -65,6 +119,7 @@ $('pause').onclick = () => { paused = !paused; };
 $('center').onclick = () => { x = W / 2; y = H / 2; };
 $('fs').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen();
 addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'SELECT') return;
   const k = e.key;
   if (k === ' ') { paused = !paused; e.preventDefault(); }
   else if (k === 'c' || k === 'C') $('center').onclick();
@@ -76,69 +131,116 @@ addEventListener('keydown', (e) => {
   }
 });
 
-// Planète dessinée une fois par réglage dans un canevas à part, puis
-// déformée cellule par cellule à chaque image
-const src = document.createElement('canvas'), sg = src.getContext('2d');
-let srcKey = '';
-function planetSource(r, lum) {
-  const key = `${r}|${lum}|${$('bands').checked}`;
+// Bruit lisse 1D dans [-1, 1] (valeurs au hasard aux entiers, raccord en S)
+function hash(i, seed) { const s = Math.sin(i * 127.1 + seed * 311.7) * 43758.5453; return 2 * (s - Math.floor(s)) - 1; }
+function vnoise(t, seed) {
+  const i = Math.floor(t), f = t - i, u = f * f * (3 - 2 * f);
+  return hash(i, seed) * (1 - u) + hash(i + 1, seed) * u;
+}
+
+// Objet dessiné une fois par réglage dans un canevas à part (marge MARG
+// autour : la déformation et le flou débordent), puis déformé et flouté
+// à chaque image
+const MARG = 24;
+const src = document.createElement('canvas'), sg = src.getContext('2d', { willReadFrequently: true });
+let srcKey = '', refR = 40;   // refR : rayon de référence des cellules de turbulence
+// Réduction par moitiés successives : un seul drawImage très réducteur crénèle
+function drawScaled(ctx, im, dx, dy, w, h) {
+  let cur = im, cw = im.naturalWidth || im.width, ch = im.naturalHeight || im.height;
+  while (cw / 2 >= w && ch / 2 >= h) {
+    const t = document.createElement('canvas');
+    t.width = Math.ceil(cw / 2); t.height = Math.ceil(ch / 2);
+    const tg = t.getContext('2d'); tg.imageSmoothingQuality = 'high';
+    tg.drawImage(cur, 0, 0, t.width, t.height);
+    cur = t; cw = t.width; ch = t.height;
+  }
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(cur, dx, dy, w, h);
+}
+function planetSource() {
+  const o = $('obj').value, lum = +$('lum').value, d = +$('size').value, z = +$('zoom').value;
+  const info = imgs[o];
+  const key = `${o}|${!!info}|${d}|${z}|${lum}|${$('bands').checked}`;
   if (key === srcKey) return;
   srcKey = key;
-  const m = Math.ceil(r) + 20;          // marge : la déformation sort du disque
-  src.width = src.height = 2 * m;
-  sg.clearRect(0, 0, 2 * m, 2 * m);
-  const saved = g;
-  g = sg; drawPlanetFlat(m, m, r, lum); g = saved;
+  if (o === 'synth' || !info) {
+    const r = d / 2, m = Math.ceil(r) + MARG;
+    src.width = src.height = 2 * m;
+    sg.clearRect(0, 0, 2 * m, 2 * m);
+    const saved = g;
+    g = sg; drawPlanetFlat(m, m, r, lum); g = saved;
+    refR = r;
+    return;
+  }
+  const k = o === 'moonsurf' ? z / 100 : d / info.disc;
+  const w = Math.max(1, Math.round(info.im.naturalWidth * k)), h = Math.max(1, Math.round(info.im.naturalHeight * k));
+  src.width = w + 2 * MARG; src.height = h + 2 * MARG;
+  sg.fillStyle = '#000'; sg.fillRect(0, 0, src.width, src.height);
+  sg.filter = `brightness(${lum / 255})`;
+  drawScaled(sg, info.im, MARG, MARG, w, h);
+  sg.filter = 'none';
+  refR = o === 'moonsurf' ? 300 : d / 2;
 }
 // Champ de déplacement lisse qui change vite : somme de quelques ondes
-// planes de directions et phases aléatoires, longueur d'onde ~ taille des cellules
+// planes de directions et phases aléatoires, longueur d'onde ~ taille des
+// cellules ; attaché à l'écran (la turbulence ne suit pas la planète)
 const waves = Array.from({ length: 6 }, () => ({
   a: Math.random() * 2 * Math.PI, ph: Math.random() * 2 * Math.PI,
   w: 15 + Math.random() * 25, ax: Math.random() < .5 ? 0 : 1,
 }));
 function field(x, y, t, L) {
   let dx = 0, dy = 0;
+  const k = 2 * Math.PI / L;
   for (const v of waves) {
-    const k = 2 * Math.PI / L;
     const s = Math.sin(k * (x * Math.cos(v.a) + y * Math.sin(v.a)) + v.w * t + v.ph);
     if (v.ax) dy += s; else dx += s;
   }
   return [dx / 1.7, dy / 1.7];
 }
 let srcPx = null, srcPxKey = '';
-function drawPlanet(px, py, r, lum, t) {
-  let amp = +$('warp').value;
-  if (!amp) { drawPlanetFlat(px, py, r, lum); return; }
-  planetSource(r, lum);
-  const S = src.width, m = S / 2, L = Math.max(8, r * +$('cell').value / 100);
+const out = document.createElement('canvas'), og = out.getContext('2d');
+// Dessine l'objet centré en (px, py), déformé de amp px, avec le filtre
+// (flou, éclat) demandé
+function drawPlanet(px, py, amp, t, filter) {
+  planetSource();
+  const SW = src.width, SH = src.height;
+  const ox = Math.round(px - SW / 2), oy = Math.round(py - SH / 2);
+  g.filter = filter;
+  if (!amp) { g.drawImage(src, ox, oy); g.filter = 'none'; return; }
+  const L = Math.max(8, refR * +$('cell').value / 100);
   // pas de repli de l'image : pente du champ (≤ 1,8·amp·2π/L) tenue sous 0,7
-  amp = Math.min(amp, 0.7 * L / (2 * Math.PI * 1.8));
-  if (srcPxKey !== srcKey) { srcPx = sg.getImageData(0, 0, S, S).data; srcPxKey = srcKey; }
-  // champ sur une grille de 8 px, interpolé : chaque pixel affiché lit la
-  // planète en (x − d), d lisse dans l'espace et changeant vite dans le temps
-  const G = 8, n = Math.ceil(S / G) + 1, fx = new Float32Array(n * n), fy = new Float32Array(n * n);
-  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-    const [dx, dy] = field(i * G - m, j * G - m, t, L);
-    fx[j * n + i] = amp * dx; fy[j * n + i] = amp * dy;
+  amp = Math.min(amp, 0.7 * L / (2 * Math.PI * 1.8), MARG - 2);
+  if (srcPxKey !== srcKey) { srcPx = sg.getImageData(0, 0, SW, SH).data; srcPxKey = srcKey; }
+  // seule la partie visible est calculée
+  const x0 = Math.max(0, -ox), y0 = Math.max(0, -oy), x1 = Math.min(SW, W - ox), y1 = Math.min(SH, H - oy);
+  if (x1 <= x0 || y1 <= y0) { g.filter = 'none'; return; }
+  const RW = x1 - x0, RH = y1 - y0;
+  // champ sur une grille de 8 px, interpolé : chaque pixel affiché lit
+  // l'objet en (x − d), d lisse dans l'espace et changeant vite dans le temps
+  const G = 8, nx = Math.ceil(RW / G) + 2, ny = Math.ceil(RH / G) + 2;
+  const fx = new Float32Array(nx * ny), fy = new Float32Array(nx * ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const [dx, dy] = field(ox + x0 + i * G, oy + y0 + j * G, t, L);
+    fx[j * nx + i] = amp * dx; fy[j * nx + i] = amp * dy;
   }
-  const out = g.createImageData(S, S), o = out.data;
-  for (let y = 0; y < S; y++) {
-    const gj = y / G, j0 = gj | 0, v = gj - j0;
-    for (let x = 0; x < S; x++) {
-      const gi = x / G, i0 = gi | 0, u = gi - i0, k = j0 * n + i0;
-      const dx = (fx[k] * (1 - u) + fx[k + 1] * u) * (1 - v) + (fx[k + n] * (1 - u) + fx[k + n + 1] * u) * v;
-      const dy = (fy[k] * (1 - u) + fy[k + 1] * u) * (1 - v) + (fy[k + n] * (1 - u) + fy[k + n + 1] * u) * v;
-      const sx = Math.round(x - dx), sy = Math.round(y - dy);
-      if (sx < 0 || sy < 0 || sx >= S || sy >= S) continue;
-      const si = (sy * S + sx) * 4, oi = (y * S + x) * 4;
+  if (out.width !== RW || out.height !== RH) { out.width = RW; out.height = RH; }
+  const img = og.createImageData(RW, RH), o = img.data;
+  for (let yy = 0; yy < RH; yy++) {
+    const gj = yy / G, j0 = gj | 0, v = gj - j0, y = y0 + yy;
+    for (let xx = 0; xx < RW; xx++) {
+      const gi = xx / G, i0 = gi | 0, u = gi - i0, k = j0 * nx + i0;
+      const dx = (fx[k] * (1 - u) + fx[k + 1] * u) * (1 - v) + (fx[k + nx] * (1 - u) + fx[k + nx + 1] * u) * v;
+      const dy = (fy[k] * (1 - u) + fy[k + 1] * u) * (1 - v) + (fy[k + nx] * (1 - u) + fy[k + nx + 1] * u) * v;
+      const sx = Math.round(x0 + xx - dx), sy = Math.round(y - dy);
+      if (sx < 0 || sy < 0 || sx >= SW || sy >= SH) continue;
+      const si = (sy * SW + sx) * 4, oi = (yy * RW + xx) * 4;
       o[oi] = srcPx[si]; o[oi + 1] = srcPx[si + 1]; o[oi + 2] = srcPx[si + 2]; o[oi + 3] = 255;
     }
   }
-  src2.width = src2.height = S;
-  src2.getContext('2d').putImageData(out, 0, 0);
-  g.drawImage(src2, Math.round(px - m), Math.round(py - m));
+  og.putImageData(img, 0, 0);
+  g.drawImage(out, ox + x0, oy + y0);
+  g.filter = 'none';
 }
-const src2 = document.createElement('canvas');
 function drawPlanetFlat(px, py, r, lum) {
   g.save();
   g.beginPath(); g.arc(px, py, r, 0, 2 * Math.PI); g.clip();
@@ -156,20 +258,53 @@ function drawPlanetFlat(px, py, r, lum) {
   g.restore();
 }
 
-let last = performance.now();
+// État du seeing q dans [0, 1] (0 : air calme, 1 : au pire) : un cycle
+// régulier mêlé d'un bruit lisse de même rythme ; la part « moments nets »
+// du temps est ramenée à 0 (paliers où le tri du Lucky Stack doit garder les images)
+function seeing(t) {
+  const P = +$('period').value, h = +$('rand').value / 100, calm = +$('calm').value / 100;
+  const cyc = 0.5 - 0.5 * Math.cos(2 * Math.PI * t / P);
+  const rnd = 0.5 + 0.5 * (0.65 * vnoise(2 * t / P, 7) + 0.35 * vnoise(6 * t / P, 11));
+  const q = (1 - h) * cyc + h * rnd;
+  return Math.max(0, Math.min(1, (q - calm) / (1 - calm)));
+}
+
+const hasFilter = typeof g.filter === 'string';
+let last = performance.now(), fpsAvg = 60, statusAt = 0;
 function frame(t) {
   const dt = Math.min(0.1, (t - last) / 1000); last = t;
-  const r = +$('size').value / 2;
+  if (dt > 0) fpsAvg += (1 / dt - fpsAvg) * 0.05;
+  const simT = t / 1000;   // la turbulence continue pendant la pause
+  planetSource();
+  const hw = src.width / 2 - MARG, hh = src.height / 2 - MARG;
   if (!paused) {
     const a = +$('dir').value * Math.PI / 180, s = +$('speed').value;
     x += vx * Math.cos(a) * s * dt; y += vy * Math.sin(a) * s * dt;
-    if (x < r) { x = r; vx = -vx; } else if (x > W - r) { x = W - r; vx = -vx; }
-    if (y < r) { y = r; vy = -vy; } else if (y > H - r) { y = H - r; vy = -vy; }
   }
-  const j = +$('jitter').value;   // agitation atmosphérique
-  const jx = j ? (Math.random() - .5) * 2 * j : 0, jy = j ? (Math.random() - .5) * 2 * j : 0;
+  // rebond ; un objet plus grand que l'écran va et vient en le couvrant
+  const lx = Math.min(hw, W - hw), hx = Math.max(hw, W - hw), ly = Math.min(hh, H - hh), hy = Math.max(hh, H - hh);
+  const ca = Math.sign(Math.cos(+$('dir').value * Math.PI / 180)) || 1, sa = Math.sign(Math.sin(+$('dir').value * Math.PI / 180)) || 1;
+  if (x < lx) { x = lx; vx = ca; } else if (x > hx) { x = hx; vx = -ca; }
+  if (y < ly) { y = ly; vy = sa; } else if (y > hy) { y = hy; vy = -sa; }
+
+  const q = seeing(simT);
+  const k = $('couple').checked ? 0.25 + 0.75 * q : 1;
+  const j = +$('jitter').value * k, jf = +$('jfreq').value;   // tip-tilt, corrélé dans le temps
+  const jx = j ? j * vnoise(simT * jf, 1) : 0, jy = j ? j * vnoise(simT * jf, 2) : 0;
+  const bmin = +$('blurmin').value, bmax = Math.max(bmin, +$('blurmax').value);
+  const blur = bmin + (bmax - bmin) * q;
+  const sc = +$('scint').value / 100, bright = 1 + sc * vnoise(simT * 12, 3);
+  const filter = (blur > 0.05 ? `blur(${blur.toFixed(2)}px) ` : '') + (sc ? `brightness(${bright.toFixed(3)})` : '') || 'none';
+
   g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
-  drawPlanet(x + jx, y + jy, r, +$('lum').value, t / 1000);
+  drawPlanet(x + jx, y + jy, +$('warp').value * k, simT, filter);
+
+  if (t - statusAt > 200) {
+    statusAt = t;
+    const bar = '█'.repeat(Math.round(q * 10)).padEnd(10, '·');
+    $('status').textContent = `seeing ${bar} flou ${blur.toFixed(1)} px  ${fpsAvg.toFixed(0)} i/s` +
+      (hasFilter ? '' : '  (flou non géré par ce navigateur)');
+  }
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
