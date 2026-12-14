@@ -101,7 +101,7 @@ function showResult() {
     `Rotation ${fr(((s.rotation_deg % 360) + 360) % 360, 1)}°${s.parity < 0 ? ' (miroir)' : ''}`,
     `Échelle  ${fr(s.native_scale_arcsec, 2)}″/px`,
     `Champ    ${angle(s.fov_width_deg)} × ${angle(s.fov_height_deg)}`,
-    `J2000 · ${s.n_matches} étoiles · ${fr((s.total_ms ?? 0) / 1000, 2)} s`,
+    `J2000 · ${s.n_matches} étoiles · ${s.frames > 1 ? `${s.frames} trames moyennées · ` : ''}${fr((s.total_ms ?? 0) / 1000, 2)} s`,
   ];
   els.result.textContent = lines.join('\n');
   const found = inField(s);

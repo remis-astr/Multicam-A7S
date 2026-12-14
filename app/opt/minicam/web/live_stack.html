@@ -83,7 +83,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       <summary>Plate solving</summary>
       <div class="section-body">
         <div style="display:flex;gap:6px;">
-          <button id="ps-solve" class="btn-primary" title="Résout l'image en cours de la caméra sur la carte : position, rotation, échelle et champ. Après une première solution, l'échelle trouvée est réutilisée (≈ 0,1 s)">Résoudre</button>
+          <button id="ps-solve" class="btn-primary" title="Résout l'image de la caméra sur la carte (≈ 2 s de pose moyennés, 10 trames au plus) : position, rotation, échelle et champ. Après une première solution, l'échelle trouvée est réutilisée, même après un redémarrage (≈ 0,1 s de calcul)">Résoudre</button>
           <button id="ps-blind" title="Résoudre sans réutiliser l'échelle précédente (après un changement d'optique)">Sans indication</button>
         </div>
         <div class="field check">

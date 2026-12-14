@@ -329,10 +329,15 @@ def _save_frame_sync(data: Any, idx: int, mode: str, session_dir: Path, app: Any
             ns.save(idx, path, encoded, **img)
         else:
             path.write_bytes(encoded)
-        # étalonnage astrométrique de la séance (constellations), en arrière-plan
+        # étalonnage astrométrique de la séance (constellations), en arrière-plan,
+        # sur la moyenne des poses récentes reçues en mémoire (en mode
+        # « événements », la plupart ne sont jamais écrites)
         sc = getattr(app.state, "tl_skycal", None)
-        if sc is not None and path.exists():
-            sc.on_frame(idx, path)
+        if sc is not None:
+            try:
+                sc.on_frame(idx, time.time(), pattern=app.state.camera.bayer_pattern, **img)
+            except Exception:
+                log.exception("étalonnage du ciel, pose %d", idx)
 
     try:
         jpeg_bytes: bytes | None = None

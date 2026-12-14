@@ -1,10 +1,13 @@
 """Client du service de plate solving (`native/platesolve`, socket Unix).
 
-La trame RAW est réduite en image mono (somme 2×2 du Bayer, demi-résolution,
-comme dans le banc `tools/platesolve`), écrite en FITS 16 bits dans /dev/shm
-puis confiée au service, qui garde l'index Skyshot ouvert. Les coordonnées
-pixel de la solution (WCS) sont celles de l'image réduite : pixel natif =
-2 × pixel réduit + 0,5.
+La trame RAW (ou la moyenne de quelques trames) est réduite en image mono
+(somme 2×2 du Bayer, demi-résolution, comme dans le banc `tools/platesolve`),
+débarrassée des pixels chauds par une médiane 3×3 quand le capteur est grand
+(≥ 3000 px de large : une étoile y couvre plusieurs pixels réduits), étirée
+linéairement du fond (médiane) aux étoiles (99,9e centile) comme sur
+Rpicamera3, écrite en FITS 16 bits dans /dev/shm puis confiée au service, qui
+garde l'index Skyshot ouvert. Les coordonnées pixel de la solution (WCS) sont
+celles de l'image réduite : pixel natif = 2 × pixel réduit + 0,5.
 """
 from __future__ import annotations
 
@@ -31,6 +34,23 @@ def bayer_to_mono(raw: np.ndarray) -> np.ndarray:
     a = raw[:h, :w].astype(np.uint32)
     s = a[0::2, 0::2] + a[0::2, 1::2] + a[1::2, 0::2] + a[1::2, 1::2]
     return np.minimum(s, 65535).astype(np.uint16)
+
+
+HOT_PIXEL_W = 3000   # largeur RAW à partir de laquelle la médiane 3×3 est sûre
+
+
+def prepare_raw(raw: np.ndarray) -> np.ndarray:
+    """Trame Bayer (ou moyenne de trames, réels) → image mono uint16
+    demi-résolution prête à résoudre : somme 2×2, médiane 3×3 contre les
+    pixels chauds sur un grand capteur, étirement linéaire fond → étoiles."""
+    import cv2
+    h, w = raw.shape[0] // 2 * 2, raw.shape[1] // 2 * 2
+    a = np.asarray(raw[:h, :w], dtype=np.float32)
+    m = a[0::2, 0::2] + a[0::2, 1::2] + a[1::2, 0::2] + a[1::2, 1::2]
+    if raw.shape[1] >= HOT_PIXEL_W:
+        m = cv2.medianBlur(m, 3)
+    lo, hi = np.percentile(m, (50, 99.9))
+    return (np.clip((m - lo) / max(float(hi - lo), 1e-6), 0, 1) * 65535).astype(np.uint16)
 
 
 def write_fits_u16(path: str, img: np.ndarray, cards: dict | None = None) -> None:
@@ -94,10 +114,10 @@ def solve_file(path: str, *, scale_arcsec: float | None = None, ra: float | None
 
 def solve_raw(raw: np.ndarray, *, cards: dict | None = None,
               native_scale_arcsec: float | None = None, **hints) -> dict:
-    """Trame Bayer uint16 → solution. L'échelle indiquée est celle des pixels
+    """Trame Bayer (uint16, ou moyenne de trames) → solution. L'échelle indiquée est celle des pixels
     natifs du capteur (″/px) ; ajoute le temps de préparation et le binning."""
     t0 = time.perf_counter()
-    mono = bayer_to_mono(raw)
+    mono = prepare_raw(raw)
     write_fits_u16(SHM_PATH, mono, cards)
     prep_ms = (time.perf_counter() - t0) * 1e3
     if native_scale_arcsec:

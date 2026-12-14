@@ -974,8 +974,13 @@ function _refreshTlPreview() {
   if (!elTlSky.checked) { elTlSkyState.textContent = ''; return; }
   fetch('/timelapse/status').then(r => r.json()).then(s => {
     const c = s.skycal;
-    elTlSkyState.textContent = !c ? '' : c.calibrated ? '' :
-      c.busy ? '(étalonnage…)' : c.tries ? `(pas encore étalonnée, ${c.tries} essai${c.tries > 1 ? 's' : ''})`
+    const fmt = (v, n) => v.toLocaleString('fr-FR', { minimumFractionDigits: n, maximumFractionDigits: n });
+    elTlSkyState.textContent = !c ? '' : c.calibrated
+      ? `(centre AD ${fmt(c.ra / 15, 2)} h, Déc ${c.dec >= 0 ? '+' : '−'}${fmt(Math.abs(c.dec), 1)}°, `
+        + `champ ${c.fov_deg}°, ${c.stars ?? '?'} étoiles${c.averaged > 1 ? `, ${c.averaged} poses moyennées` : ''})`
+      : c.busy ? '(étalonnage…)'
+      : c.tries ? `(pas encore étalonnée, ${c.tries} essai${c.tries > 1 ? 's' : ''}`
+        + `${c.error ? ` : ${c.error}` : ''} ; nouvel essai chaque minute)`
       : '(étalonnage après quelques poses)';
   }).catch(() => {});
 }
