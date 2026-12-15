@@ -179,7 +179,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       </div>
       <div class="view-tools">
         <button id="btn-live" aria-pressed="true" title="Direct de la caméra avant le lancement de l'empilement, avec les réglages de la page : seules les images retenues par la présélection de la carte si elle est active, toutes sinon">Direct</button>
-        <select id="live-view" hidden title="Aide à la mise au point (Direct). Brute : l'image telle qu'elle arrive. Recentrée : planète fixe au centre. Mini-stack : moyenne glissante des dernières images recentrées, meilleur juge du niveau de détail. Corrigée (expérimental) : chaque image redressée pour que le limbe retombe sur sa forme moyenne ; sur les essais faits jusqu'ici (vraie vidéo de Jupiter), le gain n'est pas démontré. La netteté affichée en bas sert de repère pendant qu'on tourne la mise au point : à comparer dans la même vue.">
+        <select id="live-view" hidden title="Aide à la mise au point (Direct). Brute : l'image telle qu'elle arrive. Recentrée : planète fixe au centre. Mini-stack : moyenne glissante des dernières images recentrées, meilleur juge du niveau de détail. Corrigée (expérimental) : chaque image redressée pour que ses détails (bords, globe, anneaux, bandes) retombent sur leur position moyenne ; n'enlève pas le flou, gain modeste. La netteté affichée en bas sert de repère pendant qu'on tourne la mise au point : à comparer dans la même vue.">
           <option value="raw">Brute</option>
           <option value="recentered">Recentrée</option>
           <option value="stack">Mini-stack</option>
@@ -192,7 +192,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <option value="30">30 im.</option>
           <option value="50">50 im.</option>
         </select>
-        <button id="btn-vectors" aria-pressed="false" hidden title="Points de contrôle du limbe (cyan) : bord mesuré le long de rayons, écart à sa forme moyenne grossi ×5 (vert < 2 px natifs, jaune < 5, rouge au-delà ; gris = mesure écartée). L'écart moyen s'affiche en bas.">Points</button>
+        <button id="btn-vectors" aria-pressed="false" hidden title="Points de contrôle de la vue corrigée, posés sur les détails de l'image : cyan = bord (limbe, globe, anneaux, bandes), rose = détail (tache, coin), gris = mesure écartée. Flèches : décalage local grossi ×15 (vert < 0,8 px natif, jaune < 2, rouge au-delà). L'écart moyen s'affiche en bas.">Points</button>
         <button id="btn-zoom" aria-pressed="false" title="Taille réelle (1 pixel = 1 pixel) ou ajustée à la fenêtre">1:1</button>
         <button id="btn-fullscreen" aria-label="Plein écran" title="Plein écran">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
@@ -220,7 +220,7 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
       <div class="tab-panel" data-panel="stack">
         <div class="group-title">Cible</div>
         <div class="field">
-          <label for="target-mode" title="Planète : le disque entier est dans le champ, chaque image est recentrée sur son barycentre. Surface : Lune ou Soleil en gros plan, disque partiel — la zone éclairée touche les bords, le décalage est mesuré par corrélation de phase avec l'image de référence. Choix gardé par le navigateur.">Cible</label>
+          <label for="target-mode" title="Planète : le disque entier est dans le champ, chaque image est recentrée sur son barycentre. Surface : Lune ou Soleil en gros plan, disque partiel — la zone éclairée touche les bords, le décalage est mesuré par corrélation de phase avec l'image de référence. En RAW, une surface est en général reconnue même avec « Planète » (zone recadrée : choisir « Surface » si la ligne « Surface » manque dans les statistiques) : empileur adapté, points posés sur le relief, tri par zone de l'image sur environ la dernière minute ; les ondelettes agissent alors à l'échelle 2× (détails plus gros). Choix gardé par le navigateur.">Cible</label>
           <select id="target-mode">
             <option value="disc" selected>Planète (disque entier)</option>
             <option value="surface">Surface (Lune, Soleil)</option>
@@ -752,8 +752,12 @@ elRefFrames.addEventListener('input', () => {
     showRefFrames();
     try { localStorage.setItem('lucky.refFrames', elRefFrames.value); } catch {}
 });
-// Ligne « Référence » des statistiques
+// Lignes « Référence » et « Grande surface » des statistiques
 function refLine() {
+    const i = stacker?.surfaceInfo;
+    return refText() + (i ? `\nSurface : ${i.valid} / ${i.total} points, écart ${i.rms.toFixed(1)} px` : '');
+}
+function refText() {
     const r = stacker?.referenceStatus;
     if (!r || !r.frames) return '';
     if (r.collecting) return `\nRéférence : moyenne en cours ${r.collecting} / ${r.target} images`;

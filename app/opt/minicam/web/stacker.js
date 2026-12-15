@@ -6,6 +6,7 @@ import { autoStretchParams, autoStretchRender, removeGreen8, localContrast8, str
 import { hdrCompress, fxHeavy, FX_DEFAULTS } from './render_fx.js';
 import { applyDeconv } from './deconv.js';
 import { mosaicCorrection } from './dso_stacker.js';
+import { lumaHalf, isSurface } from './live_dewarp.js';
 import { autoCropRect, rectStillCovered, cropSnap, cropPlane, clampRect } from './stack_crop.js';
 
 // Bayer pattern string → integer (OpenCV inverted naming : BG=RGGB, RG=BGGR, ...)
@@ -623,6 +624,38 @@ function runFxWorker(I, w, h, o) {
  *   const s = new StreamingStacker({ mode: 'lucky', canvas, options: { qualityThreshold: 0.02 } });
  *   await s.start('ws://192.168.7.2/ws/raw');
  */
+/**
+ * Ondelettes d'une grande surface (4K) : sur l'image réduite 2×2, l'écart
+ * étant agrandi puis ajouté. À cette taille les détails font plus de 2 px,
+ * les couches fines de la pleine résolution n'amplifieraient que du bruit ;
+ * même rendu que l'aperçu réduit affiché pendant l'empilement, et 4× plus vite.
+ */
+function applyWaveletsHalf(rgba, w, h, amounts, denoise) {
+    if (!amounts.some((a) => a !== 0) && !(denoise > 0)) return rgba;
+    const W = w >> 1, H = h >> 1, half = new Float32Array(4 * W * H);
+    for (let y = 0, o = 0; y < H; y++) for (let x = 0; x < W; x++, o += 4) {
+        const a = 4 * (2 * y * w + 2 * x), b = a + 4 * w;
+        for (let c = 0; c < 4; c++) half[o + c] = 0.25 * (rgba[a + c] + rgba[a + 4 + c] + rgba[b + c] + rgba[b + 4 + c]);
+    }
+    const sharp = applyWavelets(half, W, H, amounts, denoise);
+    if (sharp === half) return rgba;
+    const d = new Float32Array(W * H), out = new Float32Array(rgba);
+    for (let i = 0; i < d.length; i++) d[i] = sharp[4 * i + 1] - half[4 * i + 1];   // même ΔL sur les trois canaux
+    for (let y = 0; y < h; y++) {
+        const Y = Math.min(Math.max(0.5 * y - 0.25, 0), H - 1.001), j = Y | 0, b = Y - j;
+        for (let x = 0; x < w; x++) {
+            const X = Math.min(Math.max(0.5 * x - 0.25, 0), W - 1.001), i = X | 0, a = X - i, k = j * W + i, o = 4 * (y * w + x);
+            const v = (d[k] * (1 - a) + d[k + 1] * a) * (1 - b) + (d[k + W] * (1 - a) + d[k + W + 1] * a) * b;
+            out[o] += v; out[o + 1] += v; out[o + 2] += v;
+        }
+    }
+    return out;
+}
+
+// Une surface (Lune, Soleil) passe par surface_stack_worker.js à partir de
+// SURFACE_MIN_PX ; au-dessus de BIG_SURFACE_PX, aperçu réduit pendant l'empilement
+const SURFACE_MIN_PX = 6e4, BIG_SURFACE_PX = 1.5e6;
+
 export class StreamingStacker extends EventTarget {
 
     constructor({ mode, canvas, options = {} }) {
@@ -857,6 +890,8 @@ export class StreamingStacker extends EventTarget {
         this._receiver?.stop();
         this._analyzeWorker?.terminate();
         this._stackWorker?.terminate();
+        this._smallWorker?.terminate();
+        this._smallWorker = null;
         this._receiver = this._analyzeWorker = this._stackWorker = null;
     }
 
@@ -1491,6 +1526,13 @@ export class StreamingStacker extends EventTarget {
             return;
         }
 
+        // Grande surface (Lune, Soleil) : empileur à part
+        if (!this._initialized) await this._routeSurface(pixels, meta);
+        if (this._bigSurface) {
+            if (this._initialized && (srcW !== this._cropW || srcH !== this._cropH)) { this.reset(); await this._routeSurface(pixels, meta); }
+            if (this._bigSurface) return this._processBigSurface(pixels, meta, frameIdx);
+        }
+
         // 1. Analyze — Bayer (debayer + score Laplacian) ou image déjà
         // débayerisée par l'ISP (JPEG/PNG, décodage navigateur + score).
         let analyzed;
@@ -1635,7 +1677,7 @@ export class StreamingStacker extends EventTarget {
     /** Référence : { frames (moyennées, 1 = première image), collecting, target } */
     get referenceStatus() {
         return { frames: this._refBuilt || (this._initialized ? 1 : 0),
-                 collecting: this._boot ? this._boot.n : 0, target: this._refFrames };
+                 collecting: this._bigSurface ? this._surfaceInfo?.collecting ?? 0 : this._boot ? this._boot.n : 0, target: this._refFrames };
     }
 
     // Collecte de la référence : image ajoutée à la moyenne, recalée par son
@@ -1734,6 +1776,7 @@ export class StreamingStacker extends EventTarget {
     /** Pool élite : { size, capacity, minScore, replaced, bytes } (null en fenêtre glissante). */
     get eliteStats() {
         if (this._selection !== 'elite') return null;
+        if (this._bigSurface && this._surfaceInfo?.pool) return this._surfaceInfo.pool;
         const pool = this._pool;
         return {
             size: pool.length, capacity: this._poolSize, replaced: this._poolReplaced,
@@ -1741,6 +1784,96 @@ export class StreamingStacker extends EventTarget {
             bytes: pool.reduce((a, e) => a + e.store.data.byteLength, 0),
         };
     }
+
+    /**
+     * Choix de l'empileur, à la première image : image RAW d'une
+     * surface (réglage Cible, ou reconnue : pas un disque entier) avec WebGPU
+     * → surface_stack_worker.js ; sinon (planètes, petites ROI) rien ne change.
+     */
+    async _routeSurface(pixels, meta) {
+        const { width: w, height: h, format = 'raw', bayer } = meta;
+        let big = this._gpuOk && !this._noBigSurface && this._mode === 'lucky' && this._alignMode !== 'none'
+            && format === 'raw' && bayer in BAYER_INT && w * h >= SURFACE_MIN_PX;
+        if (big && this._target !== 'surface') {
+            const q = Math.max(1, Math.ceil((w >> 1) / 640));
+            big = isSurface(lumaHalf(pixels, meta, q), Math.floor((w >> 1) / q), Math.floor((h >> 1) / q), w * h < BIG_SURFACE_PX);
+        }
+        if (big && !this._bigSurface) {
+            const wk = new Worker(new URL('./surface_stack_worker.js', import.meta.url), { type: 'module' });
+            try { await this._workerInit(wk, 'surface'); }
+            catch (e) { wk.terminate(); this._noBigSurface = true; console.warn('[Stacker] empileur de surface indisponible :', e.message); return; }
+            if (this._stopped) { wk.terminate(); return; }
+            this._smallWorker = this._stackWorker;
+            this._stackWorker = wk;
+        } else if (!big && this._bigSurface) {
+            this._stackWorker.terminate();
+            this._stackWorker = this._smallWorker;
+            this._smallWorker = null;
+        }
+        this._bigSurface = big;
+    }
+
+    /** Image d'une grande surface : sélection, recalage et empilement dans surface_stack_worker.js. */
+    async _processBigSurface(pixels, meta, frameIdx) {
+        const { width: w, height: h, bayer, bit_depth: bitDepth = 16, gain, exposure_ms } = meta;
+        const t0 = performance.now(), wk = this._stackWorker;
+        this._blackLevel = (meta.black_level ?? 0) / 65535;
+        const ask = (msg, done, transfer = []) => new Promise((resolve, reject) => {
+            const requestId = ++this._reqId;
+            const handler = ({ data }) => {
+                if (data?.type === done && (data.requestId ?? requestId) === requestId) { wk.removeEventListener('message', handler); resolve(data); }
+                else if (data?.type === 'init-stacking-error' || data?.type === 'stack-frame-error') { wk.removeEventListener('message', handler); reject(new Error(data.error)); }
+            };
+            wk.addEventListener('message', handler);
+            wk.postMessage({ ...msg, requestId }, transfer);
+        });
+        if (!this._initialized) {
+            this._cropW = w; this._cropH = h;
+            await ask({ type: 'surface-init', width: w, height: h, bayer, bitDepth, black: this._blackLevel,
+                        keep: this._qualityThreshold, refFrames: this._refFrames,
+                        elite: this._selection === 'elite', poolSize: this._poolSize }, 'init-stacking-done');
+            this._initialized = true;
+        }
+        this._exposureHist.push(this._levels(pixels, bitDepth));
+        if (this._exposureHist.length > 50) this._exposureHist.shift();
+        this._exposureFormat = 'raw';
+        const px = bitDepth === 8 ? new Uint8Array(pixels) : new Uint16Array(pixels);   // copie, transférée
+        const { report: r } = await ask({ type: 'surface-frame', pixels: px, exposure_ms, gain }, 'surface-frame-done', [px.buffer]);
+        this.timings.stack.push(performance.now() - t0);
+        this._lastSharpness = r.score;
+        this._sharpnessBuffer.push(r.score);
+        if (this._sharpnessBuffer.length > this._sharpnessBufferSize) this._sharpnessBuffer.shift();
+        if (r.reset) { this._totalExpMs = 0; this._gainSum = 0; }
+        this._stackedCount = r.count;
+        this._totalExpMs += r.dExp; this._gainSum += r.dGain;
+        this._surfaceInfo = { ...r, info: r.info ?? this._surfaceInfo?.info ?? null };
+        const built = this._refBuilt;
+        this._refBuilt = r.built;
+        this.dispatchEvent(new CustomEvent('frame', { detail: { frameIndex: frameIdx, score: r.score, accepted: r.accepted,
+            stackedCount: this._stackedCount, droppedFrames: this._receiver?.droppedFrames ?? 0 } }));
+        if (r.built && r.built !== built) {
+            console.log(`[Stacker] grande surface : référence de ${r.built} images, ${r.info?.total ?? 0} points`);
+            this.dispatchEvent(new CustomEvent('reference', { detail: this.referenceStatus }));
+        }
+        const now = performance.now();
+        if (r.accepted && this._canvas && (this._stackedCount === 1 || now >= this._nextPreviewAt)) {
+            this._lastPreviewAt = now;
+            await this._updatePreview(w * h >= BIG_SURFACE_PX ? 2 : 1);
+            this._previewDone(now);
+            this.timings.preview.push(performance.now() - now);
+        }
+    }
+
+    // Niveau max et part de pixels saturés (un pixel sur 37 : toutes les couleurs)
+    _levels(px, bitDepth) {
+        const full = bitDepth === 8 ? 255 : 65535;
+        let peak = 0, sat = 0, n = 0;
+        for (let i = 0; i < px.length; i += 37, n++) { const v = px[i]; if (v > peak) peak = v; if (v >= 0.98 * full) sat++; }
+        return { peak: peak / full, clipped: sat / Math.max(1, n) };
+    }
+
+    /** Grande surface : { points valides, total, écart } de la dernière image empilée, ou null. */
+    get surfaceInfo() { return this._bigSurface ? this._surfaceInfo?.info ?? null : null; }
 
     // Mode 'stars' : une image Bayer → pixels chauds, étoiles, appariement,
     // rejet éventuel, drizzle dans le worker ; compte rendu dans
@@ -2072,7 +2205,7 @@ export class StreamingStacker extends EventTarget {
     }
 
     // Lit le stack courant depuis le GPU, étire et dessine sur le canvas
-    async _updatePreview() {
+    async _updatePreview(scale = 1) {
         // worker gardé localement : stop() peut le retirer pendant l'attente
         const wk = this._stackWorker;
         if (!wk) return;
@@ -2085,11 +2218,11 @@ export class StreamingStacker extends EventTarget {
                 }
             };
             wk.addEventListener('message', handler);
-            wk.postMessage({ type: 'get-stack-snapshot', mosaic: this._npuOn });
+            wk.postMessage({ type: 'get-stack-snapshot', mosaic: this._npuOn, scale });
         });
         if (!snap?.float32Buffer) return;
         this._setSnapFromFull({ data: new Float32Array(snap.float32Buffer), width: snap.width, height: snap.height,
-                                npuAsked: this._npuOn,
+                                ...(this._bigSurface ? { scale, big: scale === 1 } : {}), npuAsked: this._npuOn,
                                 ...(snap.mosaicBuffer ? { mosaic: new Float32Array(snap.mosaicBuffer), noise: snap.noise,
                                                           bayer: snap.bayer } : {}) });
         this._render();
@@ -2159,7 +2292,7 @@ export class StreamingStacker extends EventTarget {
             for (let i = 0; i < b.length; i++) b[i] += c[i];      // alpha : correction nulle
             base = b;
         }
-        const sharpened = post ? applyWavelets(base, w, h, this._wavelets, this._waveletDenoise)
+        const sharpened = post ? (snap.big ? applyWaveletsHalf : applyWavelets)(base, w, h, this._wavelets, this._waveletDenoise)
                                : base;
         const T = this._starLayer;
         const stars = T ? { T, amount: this._starMix.amount } : null;
