@@ -8,13 +8,27 @@ en continu (fenêtre glissante des N dernières images, luminance en
 demi-résolution), et chaque traînée est décrite pour être classée :
 
 - longueur, angle, largeur, luminosité moyenne ;
-- profil de luminosité le long du segment : un satellite est régulier, un
-  météore varie (éclat, effilement), un avion est en pointillés (feux) ;
-- continuité : la traînée prolonge-t-elle une traînée de l'image
-  précédente (même droite) ? Satellites et avions oui, météores non.
+- profil de luminosité le long du segment : pics réguliers (`blink`, flashs
+  des stroboscopes d'un avion, toutes les ~1 s) ou lisse ;
+- traînée parallèle toute proche dans la même pose (`parallel` : feux de
+  bout d'aile d'un avion) ;
+- trajectoire (`Tracks`) : les traînées qui se prolongent d'une pose à
+  l'autre (trous de TRACK_LINK poses tolérés) forment une trajectoire, et
+  une trace faible, sous le seuil de détection, dans le prolongement du
+  segment sur la différence de la pose précédente ou suivante (`before`,
+  `after`) la rallonge d'une pose.
 
-`classify()` applique des règles simples ; les vignettes (`crop`) servent à
-constituer le jeu d'exemples étiquetés d'un futur classifieur sur le NPU.
+Classement par trajectoire (`Tracks.kind`), revu à chaque pose tant
+qu'elle est ouverte (traînées des poses précédentes comprises,
+`StreakDetector.revised`) : un météore dure moins de METEOR_MAX_S, donc
+une trajectoire sur plus de poses n'en est pas un ; avion si assez de ses
+traînées ont des pics réguliers ou une parallèle ; satellite sinon. Mesuré
+sur les nuits du 06/11 et du 13/11 (règles pose par pose d'avant) : 85 à
+90 % des « météores » appartenaient à une trajectoire de 3 poses ou plus
+(avions surtout : flashs sur une traînée de feux continue), et la plupart
+des « avions » étaient des satellites faibles (profil sous 5σ, compté
+comme des trous). Les vignettes (`crop`) servent à constituer le jeu
+d'exemples étiquetés d'un futur classifieur sur le NPU.
 
 Détecteur appris (option `model`) : StreakNet, U-Net exécuté sur le NPU
 (apprentissage dans npu/allsky du dépôt A7S, sur des traînées synthétiques
@@ -65,6 +79,48 @@ HEAT_CELL, HEAT_DECAY, HEAT_BUSY = 32, 0.998, 1.0
 # pleine résolution) et contrastés (en σ du bruit), s'ils sont peu nombreux ;
 # une vraie perturbation (nuage, phares) en donnerait plus.
 DISTURBED_MIN_LEN, DISTURBED_MIN_SNR, DISTURBED_MAX_KEPT = 100, 5.0, 3
+# Classement par trajectoire : un météore dure moins de METEOR_MAX_S ; une
+# trajectoire peut manquer TRACK_LINK - 1 poses (traînée sous le seuil).
+METEOR_MAX_S = 1.0
+TRACK_LINK = 3
+# Trace faible dans la pose voisine : excès médian le long du prolongement,
+# moyenné sur 3 px de large, par rapport à des bandes parallèles (en σ du
+# bruit par pixel), au moins TRACE_MIN et TRACE_Z fois son incertitude.
+TRACE_MIN, TRACE_Z = 0.5, 4.0
+# Pics réguliers (feux à éclats) : au moins BLINK_PEAKS pics d'au moins
+# BLINK_SNR σ, séparés par un creux sous BLINK_VALLEY fois le plus faible
+# des deux, espacements réguliers (écart-type / moyenne ≤ BLINK_CV).
+# Deux pics suffisent si le creux entre eux tombe sous BLINK_DARK (ni un
+# météore ni un satellite ne s'éteignent au milieu de leur traînée).
+BLINK_PEAKS, BLINK_SNR, BLINK_VALLEY, BLINK_CV, BLINK_DARK = 3, 6.0, 0.7, 0.35, 0.3
+# Parallèle : même angle (± PARALLEL_ANGLE°), à PARALLEL_DIST px (demi-rés.)
+# de la droite, côte à côte sur au moins la moitié de la plus courte.
+PARALLEL_ANGLE, PARALLEL_DIST = 4.0, (3.0, 25.0)
+# Trajectoire « avion » : au moins cette part de ses traînées à éclats ou parallèles.
+PLANE_SHARE = 0.25
+# Une trajectoire relie des traînées jusqu'à TRACK_REACH px (demi-rés.) par
+# pose d'écart, même courtes : un avion n'est souvent détecté qu'autour de
+# ses flashs (segments de 15-20 px qui avancent de 70 px par pose). Écart à
+# la droite toléré : TRACK_PERP px + TRACK_SLOPE × distance.
+TRACK_REACH, TRACK_PERP, TRACK_SLOPE = 250.0, 6.0, 0.07
+# Part de la pose où l'objet est visible : longueur de la traînée / avance
+# d'une pose à l'autre (ramenée à la durée de pose). Un satellite est éclairé
+# toute la pose (≈ 1), un avion vu seulement à ses flashs bien moins.
+PLANE_DUTY = 0.5
+# Une traînée isolée (trajectoire courte) n'est un météore que si elle sort
+# nettement du bruit (excès moyen en σ par pixel) ; sinon « incertain » :
+# nuit du 06/11, plus de 1 100 détections isolées sans rien de visible.
+# Météore du 13/11 (pose 5590, JPEG étiré) : 7,8 ; détections de bruit : 0,5
+# en médiane, 3,7 au 99e centile.
+METEOR_SNR = 4.0
+# Traînée isolée courte (< METEOR_SHORT px pleine rés.) : point ou tache
+# plutôt que météore, sauf nettement au-dessus du bruit.
+METEOR_SHORT, METEOR_SHORT_SNR = 60, 8.0
+# Halo : bandes parallèles à HALO_OFFSETS px (demi-rés.) de la traînée, la
+# plus claire rapportée à la traînée. Presque nul pour un météore ; fort pour
+# une double traînée d'avion ou des fils éclairés par une lampe : pas un météore.
+HALO_OFFSETS = (-15, -11, -7, 7, 11, 15)
+HALO_MAX = 0.25
 
 
 # Calculs par pixel autour de StreakNet en Halide (native/streakprep_gen.cpp,
@@ -173,15 +229,17 @@ def same_place(a, b) -> bool:
     return d < 0.3 * L + 4
 
 
-def continues_from(p, w, poses: int = 1) -> bool:
+def continues_from(p, w, poses: int = 1, step: float = 1.0) -> bool:
     """w prolonge p : même droite, déplacé le long d'elle d'une longueur de
     traînée environ (pose suivante d'un objet qui traverse le champ), ou
-    d'autant de longueurs que de poses les séparent."""
+    d'autant de longueurs que de poses les séparent. step : période des
+    poses / durée de pose (intervalle plus long que la pose : l'objet
+    avance de step longueurs d'une pose à l'autre)."""
     if not collinear(p, w):
         return False
     L = max(math.hypot(p[2] - p[0], p[3] - p[1]), math.hypot(w[2] - w[0], w[3] - w[1]))
     d = math.hypot((p[0] + p[2] - w[0] - w[2]) / 2, (p[1] + p[3] - w[1] - w[3]) / 2)
-    return 0.3 * L + 4 <= d <= poses * (2.5 * L + 10)
+    return 0.3 * L + 4 <= d <= poses * ((step + 1.5) * L + 10)
 
 
 def segments(prob: np.ndarray, thresh: float = 0.5, min_px: int = 10,
@@ -261,10 +319,138 @@ class Streak:
     angle: float       # degrés, 0..180
     brightness: float  # excès moyen sur le fond (unités de l'image)
     profile_cv: float  # écart-type / moyenne du profil le long du segment
-    gaps: float        # part du segment sous le seuil (pointillés)
-    continues: bool    # prolonge une traînée de l'image précédente
+    gaps: float        # part du segment sous 0,3 × son niveau haut (trous)
+    continues: bool    # prolonge une traînée d'une pose précédente
     kind: str = "?"
     crop: np.ndarray | None = field(default=None, repr=False)
+    frame: int = -1
+    uid: int = 0       # numéro unique dans la séquence
+    snr: float = 0.0   # excès moyen le long du segment, en σ du bruit par pixel
+    halo: float = 0.0  # bande parallèle la plus claire / traînée
+    blink: int = 0     # nombre de pics réguliers (0 : aucun motif)
+    parallel: bool = False   # traînée parallèle proche dans la même pose
+    before: bool = False     # trace faible dans le prolongement, pose précédente
+    after: bool | None = None  # idem pose suivante (None : pas encore vue)
+    track: "Track | None" = field(default=None, repr=False)
+
+    def half(self, scale: int) -> tuple:
+        return (self.x1 / scale, self.y1 / scale, self.x2 / scale, self.y2 / scale)
+
+
+@dataclass
+class Track:
+    """Traînées successives d'un même objet."""
+    members: list = field(default_factory=list)
+    first: int = 0
+    last: int = 0
+    duty: list = field(default_factory=list)   # longueur / avance, par liaison
+
+    def poses(self) -> int:
+        """Poses couvertes, traces faibles aux deux bouts comprises."""
+        b = any(m.before for m in self.members if m.frame == self.first)
+        a = any(m.after for m in self.members if m.frame == self.last)
+        return self.last - self.first + 1 + int(b) + int(a)
+
+    def kind(self, max_meteor_poses: int) -> str:
+        # fragments brillants d'une même pose : l'objet s'éteint entre deux flashs
+        by_frame: dict[int, int] = {}
+        for m in self.members:
+            if m.snr >= BLINK_SNR:
+                by_frame[m.frame] = by_frame.get(m.frame, 0) + 1
+        plane = sum(1 for m in self.members
+                    if m.blink or m.parallel or (m.snr >= BLINK_SNR and by_frame[m.frame] > 1))
+        if plane and plane >= PLANE_SHARE * len(self.members):
+            return "avion"
+        if self.duty and float(np.median(self.duty)) < PLANE_DUTY:
+            return "avion"
+        if self.poses() > max_meteor_poses:
+            return "satellite"
+        best = max(self.members, key=lambda m: m.snr)
+        if best.snr < METEOR_SNR or min(m.halo for m in self.members) > HALO_MAX or \
+                (max(m.length for m in self.members) < METEOR_SHORT and best.snr < METEOR_SHORT_SNR):
+            return "incertain"
+        return "météore"
+
+
+def links(p: tuple, w: tuple, poses: int, step: float = 1.0) -> float | None:
+    """w (demi-rés.) suit p à `poses` poses d'écart sur la même droite :
+    avance par pose ramenée à la durée de pose, sinon None. Plus permissif
+    que continues_from (segments courts loin l'un de l'autre)."""
+    La = math.hypot(p[2] - p[0], p[3] - p[1])
+    Lb = math.hypot(w[2] - w[0], w[3] - w[1])
+    if min(La, Lb) < 1:
+        return None
+    dx, dy = (w[0] + w[2] - p[0] - p[2]) / 2, (w[1] + w[3] - p[1] - p[3]) / 2
+    d = math.hypot(dx, dy)
+    L = max(La, Lb)
+    if not 0.3 * L + 4 <= d <= max(poses, 1) * max((step + 1.5) * L + 10, step * TRACK_REACH):
+        return None
+
+    def adiff(a, b):
+        return min(abs(a - b) % 180, 180 - abs(a - b) % 180)
+    aa = math.degrees(math.atan2(p[3] - p[1], p[2] - p[0])) % 180
+    ab = math.degrees(math.atan2(w[3] - w[1], w[2] - w[0])) % 180
+    if d >= L:
+        # loin : chaque segment dans la direction du déplacement, avec une
+        # tolérance plus large pour les segments courts (angle mal mesuré)
+        ad = math.degrees(math.atan2(dy, dx)) % 180
+        if adiff(aa, ad) > 6 + 80 / La or adiff(ab, ad) > 6 + 80 / Lb:
+            return None
+    else:
+        if adiff(aa, ab) > 8.0:
+            return None
+        ux, uy = (p[2] - p[0]) / La, (p[3] - p[1]) / La
+        if abs(dx * uy - dy * ux) > TRACK_PERP + TRACK_SLOPE * d:
+            return None
+    return d / (max(poses, 1) * step)
+
+
+class Tracks:
+    """Trajectoires ouvertes : une traînée rejoint celle dont elle prolonge
+    une traînée des TRACK_LINK poses précédentes (dans un sens ou l'autre)."""
+
+    def __init__(self, scale: int) -> None:
+        self.scale = scale
+        self.open: list[Track] = []
+
+    def update(self, frame: int, streaks: list[Streak], max_meteor_poses: int,
+               step: float = 1.0) -> list[Streak]:
+        """Rattache les traînées de la pose, puis reclasse les trajectoires
+        ouvertes -> traînées des poses précédentes dont le type a changé."""
+        self.open = [t for t in self.open if frame - t.last <= TRACK_LINK]
+        ends = [(t, [m for m in t.members if m.frame == t.last]) for t in self.open]
+        for s in streaks:
+            hs = s.half(self.scale)
+            t = None
+            for u, refs in ends:
+                adv = [a for m in refs
+                       if (a := links(m.half(self.scale), hs, frame - m.frame, step)) is not None]
+                if adv:
+                    s.continues = True
+                    L = (s.length + sum(m.length for m in refs) / len(refs)) / 2 / self.scale
+                    u.duty.append(L / max(min(adv), 1e-6))
+                    t = u
+                    break
+            if t is None:
+                # autre fragment de la même pose (deux flashs d'un avion)
+                t = next((u for u in self.open
+                          if any(m.frame == frame and links(m.half(self.scale), hs, 0, step) is not None
+                                 for m in u.members[-4:])), None)
+            if t is None:
+                t = Track(first=frame)
+                self.open.append(t)
+            t.members.append(s)
+            t.last = frame
+            s.track = t
+        revised = []
+        for t in self.open:
+            k = t.kind(max_meteor_poses)
+            for m in t.members:
+                if m.kind != k:
+                    if m.frame != frame and m.kind != "?":
+                        revised.append(m)
+                    m.kind = k
+        return revised
 
 
 class StreakDetector:
@@ -305,6 +491,24 @@ class StreakDetector:
         # de taille quelconque, étirée sur l'image entière (None = aucune)
         self.exclude: np.ndarray | None = None
         self.excluded = 0                              # traînées rejetées par la zone
+        # durée de pose et période des poses (intervalle) : durée d'un météore
+        # en poses, avance d'un satellite d'une pose à l'autre
+        self.exposure_s = 1.0
+        self.period_s = 1.0
+        self.tracks = Tracks(scale)
+        self.revised: list[Streak] = []    # reclassées par la dernière pose
+        self._frame = 0
+        self._uid = 0
+        self._last_diff: tuple | None = None           # (différence, σ) de la pose précédente
+
+    @property
+    def max_meteor_poses(self) -> int:
+        """Poses que peut couvrir un météore (à cheval sur deux poses)."""
+        return math.ceil(METEOR_MAX_S / max(self.period_s, self.exposure_s, 0.01)) + 1
+
+    @property
+    def step(self) -> float:
+        return max(self.period_s / max(self.exposure_s, 0.01), 1.0)
 
     def _gray(self, img: np.ndarray) -> np.ndarray:
         # mêmes poids 0,299 / 0,587 / 0,114 que l'apprentissage, calculés par
@@ -321,11 +525,16 @@ class StreakDetector:
         g = g.astype(np.float32)
         return cv2.resize(g, (w // s, h // s), interpolation=cv2.INTER_AREA)
 
-    def add(self, img: np.ndarray) -> list[Streak]:
+    def add(self, img: np.ndarray, frame: int | None = None) -> list[Streak]:
         """Image suivante (HxW ou HxWx3, BGR, n'importe quelle échelle) ->
-        traînées détectées (vides tant que la fenêtre n'est pas pleine)."""
+        traînées détectées (vides tant que la fenêtre n'est pas pleine).
+        frame : numéro de la pose (sinon compté ici). Les traînées des poses
+        précédentes reclassées sont dans self.revised."""
+        frame = self._frame + 1 if frame is None else frame
+        self._frame = frame
         g = self._gray(img)
         streaks: list[Streak] = []
+        diff = None
         if self.model is not None:
             if len(self.history) == self.history.maxlen:
                 segs, diff, mad = self._net(g)
@@ -354,7 +563,22 @@ class StreakDetector:
         self.history.append(g)
         streaks = self._not_fixed(self._outside_zone(streaks, img.shape[:2]), img.shape[:2])
         for s in streaks:
-            s.kind = classify(s)
+            self._uid += 1
+            s.uid, s.frame = self._uid, frame
+        _mark_parallel(streaks, self.scale)
+        # traces faibles : pose précédente pour celles-ci, celle-ci pour les précédentes
+        if diff is not None:
+            mad = noise_sigma(diff)
+            if self._last_diff is not None:
+                for s in streaks:
+                    s.before = trace(*self._last_diff, s.half(self.scale), self.step)
+            for p in self.previous:
+                if p.frame == frame - 1:
+                    p.after = trace(diff, mad, p.half(self.scale), self.step)
+            self._last_diff = (diff, mad)
+        else:
+            self._last_diff = None
+        self.revised = self.tracks.update(frame, streaks, self.max_meteor_poses, self.step)
         self.previous = streaks
         return streaks
 
@@ -466,7 +690,7 @@ class StreakDetector:
         xs = np.linspace(x1, x2, n).round().astype(int).clip(0, diff.shape[1] - 1)
         ys = np.linspace(y1, y2, n).round().astype(int).clip(0, diff.shape[0] - 1)
         prof = diff[ys, xs]
-        on = prof > self.k_sigma * mad
+        band = _band(diff, x1, y1, x2, y2, n)
         # largeur : excès sur un petit segment perpendiculaire au milieu
         ang = math.atan2(y2 - y1, x2 - x1)
         mx, my = (x1 + x2) / 2, (y1 + y2) / 2
@@ -477,22 +701,11 @@ class StreakDetector:
         st = Streak(x1 * s, y1 * s, x2 * s, y2 * s, length=n * s,
                     angle=math.degrees(ang) % 180, brightness=float(prof.mean()),
                     profile_cv=float(prof.std() / max(prof.mean(), 1e-6)),
-                    gaps=float(1 - on.mean()), continues=self._continues(x1, y1, x2, y2))
+                    gaps=_gaps(band, mad), continues=False, blink=blink(band, mad),
+                    snr=float(np.nanmean(band) / mad) if np.isfinite(band).any() else 0.0,
+                    halo=_halo(diff, x1, y1, x2, y2, n, band))
         st.crop = _crop(img, st, self.crop_size)
         return st
-
-    def _continues(self, x1, y1, x2, y2) -> bool:
-        """Même droite qu'une traînée de l'image précédente (angle et distance)."""
-        a = math.degrees(math.atan2(y2 - y1, x2 - x1)) % 180
-        for p in self.previous:
-            px1, py1, px2, py2 = (v / self.scale for v in (p.x1, p.y1, p.x2, p.y2))
-            if min(abs(a - p.angle), 180 - abs(a - p.angle)) > 3:
-                continue
-            # distance du milieu courant à la droite précédente
-            num = abs((py2 - py1) * (x1 + x2) / 2 - (px2 - px1) * (y1 + y2) / 2 + px2 * py1 - py2 * px1)
-            if num / max(math.hypot(px2 - px1, py2 - py1), 1e-6) < 4:
-                return True
-        return False
 
 
 def _merge(segs: np.ndarray) -> list:
@@ -535,12 +748,124 @@ def _crop(img: np.ndarray, s: Streak, size: int) -> np.ndarray:
     return cv2.resize(c, (size, size), interpolation=cv2.INTER_AREA)
 
 
-def classify(s: Streak) -> str:
-    """Règles provisoires (à remplacer par le classifieur NPU appris sur des
-    vignettes étiquetées) : pointillés = avion ; prolonge l'image précédente
-    ou profil régulier = satellite ; isolé à profil variable = météore."""
-    if s.gaps > 0.35:
-        return "avion"
-    if s.continues or s.profile_cv < 0.45:
-        return "satellite"
-    return "météore"
+def _band(diff: np.ndarray, x1, y1, x2, y2, n: int, offset: float = 0.0) -> np.ndarray:
+    """Profil le long du segment, moyenne de 3 px de large (décalé de
+    `offset` px perpendiculairement) ; NaN hors de l'image."""
+    L = max(math.hypot(x2 - x1, y2 - y1), 1e-6)
+    nx, ny = (y1 - y2) / L, (x2 - x1) / L
+    t = np.linspace(0.0, 1.0, max(n, 2))
+    h, w = diff.shape
+    acc = np.zeros(len(t))
+    ok = np.ones(len(t), bool)
+    for o in (offset - 1, offset, offset + 1):
+        xs = np.rint(x1 + t * (x2 - x1) + o * nx).astype(int)
+        ys = np.rint(y1 + t * (y2 - y1) + o * ny).astype(int)
+        inside = (xs >= 0) & (xs < w) & (ys >= 0) & (ys < h)
+        ok &= inside
+        acc[inside] += diff[ys[inside], xs[inside]]
+    acc /= 3
+    acc[~ok] = np.nan
+    return acc
+
+
+def _halo(diff: np.ndarray, x1, y1, x2, y2, n: int, band: np.ndarray) -> float:
+    """Bande parallèle la plus claire (médiane le long du segment) rapportée
+    à la traînée."""
+    on = float(np.nanmedian(band)) if np.isfinite(band).any() else 0.0
+    if on <= 0:
+        return 0.0
+    side = [np.nanmedian(b) for o in HALO_OFFSETS
+            if np.isfinite(b := _band(diff, x1, y1, x2, y2, n, o)).any()]
+    return float(max(side) / on) if side else 0.0
+
+
+def blink(band: np.ndarray, sigma: float) -> int:
+    """Nombre de pics régulièrement espacés le long du profil (feux à éclats
+    d'un avion : flash ~1 fois par seconde, net au-dessus de la traînée des
+    feux de position), 0 s'il n'y a pas de tel motif."""
+    p = band[np.isfinite(band)]
+    if len(p) < 3 * BLINK_PEAKS:
+        return 0
+    p = np.convolve(p, [0.25, 0.5, 0.25], "same")
+    floor = BLINK_SNR * sigma
+    cand = [i for i in range(1, len(p) - 1) if p[i] >= p[i - 1] and p[i] > p[i + 1] and p[i] >= floor]
+    peaks: list[int] = []
+    for i in cand:
+        if peaks and min(p[peaks[-1]:i + 1]) > BLINK_VALLEY * min(p[peaks[-1]], p[i]):
+            if p[i] > p[peaks[-1]]:       # pas de creux : un seul pic, le plus haut
+                peaks[-1] = i
+            continue
+        peaks.append(i)
+    if len(peaks) == 2 and min(p[peaks[0]:peaks[1] + 1]) <= BLINK_DARK * min(p[peaks[0]], p[peaks[1]]):
+        return 2
+    if len(peaks) < BLINK_PEAKS:
+        return 0
+    sp = np.diff(peaks)
+    return len(peaks) if sp.std() <= BLINK_CV * sp.mean() else 0
+
+
+def _gaps(band: np.ndarray, sigma: float) -> float:
+    """Part du profil sous 0,3 × son niveau haut (90e centile) ; 0 pour une
+    traînée trop faible pour qu'un trou se distingue du bruit."""
+    p = band[np.isfinite(band)]
+    if not len(p):
+        return 0.0
+    top = float(np.percentile(p, 90))
+    if top < BLINK_SNR * sigma:
+        return 0.0
+    return float(np.mean(p < 0.3 * top))
+
+
+def trace(diff: np.ndarray, sigma: float, seg: tuple, step: float = 1.0) -> bool:
+    """Trace faible du même objet dans une pose voisine (différence `diff`,
+    demi-rés.) : dans le prolongement du segment, d'un côté ou de l'autre,
+    là où l'objet serait passé pendant la pose précédente ou suivante, plus
+    clair que des bandes parallèles de part et d'autre. Un satellite en laisse
+    une même sous le seuil de détection, un météore non."""
+    x1, y1, x2, y2 = seg
+    L = math.hypot(x2 - x1, y2 - y1)
+    if L < 4:
+        return False
+    ux, uy = (x2 - x1) / L, (y2 - y1) / L
+    n = max(int(L), 4)
+    t0 = (step - 1) * L + 2
+    need = TRACE_MIN * sigma
+    for ex, ey, sgn in ((x2, y2, 1), (x1, y1, -1)):
+        a = (ex + sgn * ux * t0, ey + sgn * uy * t0)
+        b = (ex + sgn * ux * (t0 + L), ey + sgn * uy * (t0 + L))
+        on = _band(diff, *a, *b, n)
+        if np.isfinite(on).sum() < n / 2:
+            continue
+        off = np.concatenate([_band(diff, *a, *b, n, o) for o in (-10, -7, 7, 10)])
+        off = off[np.isfinite(off)]
+        if not len(off):
+            continue
+        on = on[np.isfinite(on)]
+        excess = float(np.median(on) - np.median(off))
+        if excess >= max(need, TRACE_Z * 1.25 * sigma / math.sqrt(3 * len(on))):
+            return True
+    return False
+
+
+def _mark_parallel(streaks: list[Streak], scale: int) -> None:
+    """Traînées d'une même pose parallèles et côte à côte (feux de bout
+    d'aile, feu à éclats à côté des feux de position)."""
+    for i, a in enumerate(streaks):
+        for b in streaks[i + 1:]:
+            da = abs(a.angle - b.angle)
+            if min(da, 180 - da) > PARALLEL_ANGLE:
+                continue
+            pa, pb = a.half(scale), b.half(scale)
+            La = max(math.hypot(pa[2] - pa[0], pa[3] - pa[1]), 1e-6)
+            ux, uy = (pa[2] - pa[0]) / La, (pa[3] - pa[1]) / La
+            mx, my = (pb[0] + pb[2]) / 2 - pa[0], (pb[1] + pb[3]) / 2 - pa[1]
+            dist = abs(mx * uy - my * ux)
+            if not PARALLEL_DIST[0] <= dist <= PARALLEL_DIST[1]:
+                continue
+            # recouvrement le long de la droite de a
+            b0 = (pb[0] - pa[0]) * ux + (pb[1] - pa[1]) * uy
+            b1 = (pb[2] - pa[0]) * ux + (pb[3] - pa[1]) * uy
+            lo, hi = max(0.0, min(b0, b1)), min(La, max(b0, b1))
+            Lb = math.hypot(pb[2] - pb[0], pb[3] - pb[1])
+            if hi - lo >= 0.5 * min(La, Lb):
+                a.parallel = b.parallel = True

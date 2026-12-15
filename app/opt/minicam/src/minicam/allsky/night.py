@@ -324,7 +324,16 @@ class NightSession:
                 shutil.copyfile(EXCLUSION, own)
             else:
                 own.unlink(missing_ok=True)
+        if self.detector is not None:
+            try:
+                sinfo = json.loads((session_dir / "session_info.json").read_text())
+            except (OSError, ValueError):
+                sinfo = {}
+            exp = float(sinfo.get("exposure_ms") or 1000.0) / 1000
+            self.detector.exposure_s = exp
+            self.detector.period_s = max(exp, float(sinfo.get("interval_s") or 0.0))
         self.found: list[dict] = []
+        self._entries: dict[int, dict] = {}     # numéro de traînée -> entrée de streaks.json
         self._lock = threading.Lock()
         self.events = bool(options.get("allsky_events_only")) and self.detector is not None
         kinds = options.get("allsky_event_kinds")
@@ -377,8 +386,11 @@ class NightSession:
         try:
             img = bgr if bgr is not None else cv2.cvtColor(raw, _CV2_BAYER_BGR[self.bayer])
             with self._lock:
-                streaks = self.detector.add(img)
+                streaks = self.detector.add(img, frame=idx)
+                revised = self._revise(self.detector.revised)
             if not streaks:
+                if revised:
+                    (self.dir / "streaks.json").write_text(json.dumps(self.found))
                 return []
             (self.dir / "streaks").mkdir(exist_ok=True)
             for k, s in enumerate(streaks):
@@ -388,17 +400,39 @@ class NightSession:
                 c = np.clip((c - lo) / max(hi - lo, 1e-6), 0, 1) ** 0.5
                 cv2.imwrite(str(self.dir / "streaks" / name), (c * 255).astype(np.uint8),
                             [cv2.IMWRITE_JPEG_QUALITY, 90])
-                self.found.append(dict(frame=idx, kind=s.kind, crop=name,
-                                       x1=s.x1, y1=s.y1, x2=s.x2, y2=s.y2,
-                                       length=round(s.length), angle=round(s.angle, 1),
-                                       brightness=round(s.brightness, 1),
-                                       profile_cv=round(s.profile_cv, 2), gaps=round(s.gaps, 2),
-                                       continues=s.continues))
+                entry = dict(frame=idx, kind=s.kind, crop=name,
+                             x1=s.x1, y1=s.y1, x2=s.x2, y2=s.y2,
+                             length=round(s.length), angle=round(s.angle, 1),
+                             brightness=round(s.brightness, 1),
+                             profile_cv=round(s.profile_cv, 2), gaps=round(s.gaps, 2),
+                             continues=s.continues, blink=s.blink, parallel=s.parallel, snr=round(s.snr, 1), halo=round(s.halo, 2),
+                             before=s.before, track=s.track.members[0].uid if s.track else s.uid)
+                self.found.append(entry)
+                self._entries[s.uid] = entry
             (self.dir / "streaks.json").write_text(json.dumps(self.found))
             return [s.kind for s in streaks]
         except Exception:
             log.exception("[allsky] traînées, image %d", idx)
             return []
+
+    def _revise(self, revised: list) -> int:
+        """Traînées des poses précédentes reclassées par la trajectoire :
+        type, continuité et trace suivante mis à jour, vignette renommée."""
+        n = 0
+        for s in revised:
+            e = self._entries.get(s.uid)
+            if e is None:
+                continue
+            new = e["crop"].rsplit("_", 1)[0] + f"_{s.kind}.jpg"
+            try:
+                (self.dir / "streaks" / e["crop"]).rename(self.dir / "streaks" / new)
+                e["crop"] = new
+            except OSError:
+                pass
+            e.update(kind=s.kind, continues=s.continues, after=s.after,
+                     track=s.track.members[0].uid if s.track else s.uid)
+            n += 1
+        return n
 
     def finish(self) -> None:
         counts: dict[str, int] = {}

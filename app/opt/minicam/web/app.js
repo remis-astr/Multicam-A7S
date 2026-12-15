@@ -852,7 +852,7 @@ function _videoOpts() {
   return o;
 }
 
-const _KIND_ICON = { 'satellite': '🛰', 'météore': '☄', 'avion': '✈' };
+const _KIND_ICON = { 'satellite': '🛰', 'météore': '☄', 'avion': '✈', 'incertain': '❔' };
 function _allskyLine(s) {
   const parts = [];
   if (s.has_video && s.video !== 'running' && s.video !== 'queued')
@@ -898,7 +898,9 @@ async function _toggleStreaks(card, sid) {
     const fig = document.createElement('figure');
     fig.style.cssText = 'margin:0;font-size:11px;text-align:center;';
     fig.innerHTML = `<img src="/timelapse/sessions/${sid}/streaks/${st.crop}" width="96" height="96" alt="" loading="lazy" ` +
-      `title="image ${st.frame}, ${st.length} px, profil ${st.profile_cv}, trous ${st.gaps}">` +
+      `title="image ${st.frame}, ${st.length} px, profil ${st.profile_cv}, trous ${st.gaps}` +
+      `${st.blink ? `, ${st.blink} éclats` : ''}${st.parallel ? ', parallèle' : ''}` +
+      `${st.track !== undefined ? `, trajectoire ${st.track}` : ''}">` +
       `<figcaption>${_KIND_ICON[st.kind] || ''} n°${st.frame}</figcaption>`;
     box.appendChild(fig);
   }
