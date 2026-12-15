@@ -221,6 +221,21 @@ details.section[open] > summary::after { content: "−"; }
   background: var(--overlay); color: var(--overlay-text); width: auto;
 }
 .view-tools [hidden] { display: none; }
+/* zoom numérique (ui_zoom.js) */
+.zoom-group { display: flex; }
+.zoom-group button { border-radius: 0; }
+.zoom-group button + button { margin-left: -1px; }
+.zoom-group button:first-child { border-radius: 6px 0 0 6px; }
+.zoom-group button:last-child { border-radius: 0 6px 6px 0; }
+#btn-zoom-fit { min-width: 62px; font-variant-numeric: tabular-nums; }
+.viewport.zoomable { touch-action: pan-x pan-y; }   /* deux doigts = zoom de l'image, pas de la page */
+.viewport.zoomed, .viewport.zoomable:fullscreen { touch-action: none; }
+.viewport.zoomed { cursor: grab; }
+.viewport.zoomed.grabbing { cursor: grabbing; user-select: none; }
+.zoomable .view-tools { left: 12px; flex-wrap: wrap; justify-content: flex-end; pointer-events: none; }
+.zoomable .view-tools > * { pointer-events: auto; }
+.zoomable .view-banner { top: 56px; right: 12px; }   /* sous la barre d'outils, plus longue */
+@media (max-width: 999px) { .zoom-group { display: none; } }   /* deux doigts ; la barre reste courte */
 .view-banner { position: absolute; top: 12px; left: 12px; right: 210px; z-index: 2; }
 
 .readout {

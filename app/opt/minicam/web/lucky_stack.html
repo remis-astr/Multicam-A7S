@@ -193,7 +193,12 @@ try { if (localStorage.getItem('minicam.theme') === 'night') document.documentEl
           <option value="50">50 im.</option>
         </select>
         <button id="btn-vectors" aria-pressed="false" hidden title="Points de contrôle de la vue corrigée, posés sur les détails de l'image : cyan = bord (limbe, globe, anneaux, bandes), rose = détail (tache, coin), gris = mesure écartée. Flèches : décalage local grossi ×15 (vert < 0,8 px natif, jaune < 2, rouge au-delà). L'écart moyen s'affiche en bas.">Points</button>
-        <button id="btn-zoom" aria-pressed="false" title="Taille réelle (1 pixel = 1 pixel) ou ajustée à la fenêtre">1:1</button>
+        <span class="zoom-group" role="group" aria-label="Zoom">
+          <button id="btn-zoom-out" aria-label="Dézoomer" title="Dézoomer (touche −)">−</button>
+          <button id="btn-zoom-fit" aria-pressed="false" title="Zoom de l'affichage ; cliquer pour revenir à l'image ajustée à la fenêtre (touche 0). Molette ou deux doigts : zoomer sur le point visé ; glisser : se déplacer ; double-clic : ×3 ou image entière. N'agit que sur l'affichage, pas sur le stack ni les exports.">Ajusté</button>
+          <button id="btn-zoom-in" aria-label="Zoomer" title="Zoomer (touche +)">+</button>
+        </span>
+        <button id="btn-zoom" aria-pressed="false" title="Taille réelle (1 pixel de l'image affichée = 1 pixel de l'écran) ou ajustée à la fenêtre">1:1</button>
         <button id="btn-fullscreen" aria-label="Plein écran" title="Plein écran">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
         </button>
@@ -1278,7 +1283,7 @@ function _resetUI() {
     btnReset.disabled = false;
 }
 
-initShell({ tabsKey: 'lucky.tab', defaultTab: 'stack' });
+initShell({ tabsKey: 'lucky.tab', defaultTab: 'stack', zoom: true });
 </script>
 </body>
 </html>

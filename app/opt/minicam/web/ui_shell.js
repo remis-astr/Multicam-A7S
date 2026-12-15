@@ -8,6 +8,8 @@
  * tête de page (pas de flash), ce module ne fait que le bouton.
  */
 
+import { initZoom } from './ui_zoom.js';
+
 /** Mode nuit : bouton #btn-theme, choix commun à toutes les pages. */
 function initTheme() {
     const btn = document.getElementById('btn-theme');
@@ -52,11 +54,11 @@ function initTabs(storageKey, fallback) {
 }
 
 /** Aperçu : #btn-zoom (1:1 / ajusté) et #btn-fullscreen sur #preview-box. */
-function initViewport() {
+function initViewport(zoom) {
     const box = document.getElementById('preview-box');
     if (!box) return;
     const btnZoom = document.getElementById('btn-zoom');
-    btnZoom?.addEventListener('click', () => {
+    if (!zoom) btnZoom?.addEventListener('click', () => {
         const on = box.classList.toggle('actual');
         btnZoom.setAttribute('aria-pressed', on ? 'true' : 'false');
     });
@@ -173,6 +175,8 @@ function initPinchZoom() {
  * @param {string} [opts.defaultTab]  onglet par défaut (bureau)
  * @param {boolean} [opts.viewport]   1:1 et plein écran de l'aperçu (false si
  *                                    la page les gère elle-même)
+ * @param {boolean} [opts.zoom]       zoom numérique aussi en fenêtre (ui_zoom.js),
+ *                                    à la place du zoom limité au plein écran
  */
 // Les cartes n'ont pas d'horloge matérielle ni Internet au jardin : chaque
 // page leur passe l'heure du navigateur. La carte la relaie à une caméra de
@@ -200,11 +204,12 @@ function applyName() {
     }).catch(() => {});
 }
 
-export function initShell({ tabsKey = null, defaultTab = null, viewport = true } = {}) {
+export function initShell({ tabsKey = null, defaultTab = null, viewport = true, zoom = false } = {}) {
     applyName();
     syncClock();
     initTheme();
     if (tabsKey) initTabs(tabsKey, defaultTab);
-    if (viewport) initViewport();
-    initPinchZoom();     // aussi quand la page gère son plein écran (Caméra)
+    if (viewport) initViewport(zoom);
+    if (zoom) initZoom();
+    else initPinchZoom();     // aussi quand la page gère son plein écran (Caméra)
 }
