@@ -79,15 +79,31 @@ function meanBrightness(float32Buf, w, h) {
 
 // black : niveau de noir du capteur (0–1), retiré avant les moyennes — sinon
 // le piédestal, identique sur les 3 canaux, tire les gains vers 1.
-function computeAWBGains(float32Buf, w, h, black = 0, step = 16) {
+// dim : image sombre (Lucky) — seuil abaissé à 30 % de l'objet quand il ne
+// dépasse pas assez le seuil fixe, sinon presque aucun pixel n'était retenu,
+// les gains restaient à 1 et l'image gardait le vert dominant du capteur.
+function awbThreshold(rgba, n, black, step) {
+    const thr = 10 / 255, rank = Math.max(10, Math.floor(n / step * 1e-4));
+    const lum = (i) => (rgba[i*4] + rgba[i*4+1] + rgba[i*4+2]) / 3 - black;
+    let bright = 0;
+    for (let i = 0; i < n; i += step) if (lum(i) > thr / 0.3 && ++bright > rank) return thr;
+    const all = new Float32Array(Math.ceil(n / step));
+    for (let i = 0, j = 0; i < n; i += step) all[j++] = lum(i);
+    all.sort();
+    const top = all[Math.max(0, all.length - 1 - rank)];   // max robuste
+    return Math.max(0, Math.min(thr, 0.3 * top));
+}
+
+function computeAWBGains(float32Buf, w, h, black = 0, step = 16, dim = false) {
     const rgba = new Float32Array(float32Buf);
     const n    = w * h;
+    const thr  = dim ? awbThreshold(rgba, n, black, step) : 10 / 255;
     let sumR = 0, sumG = 0, sumB = 0, count = 0;
     for (let i = 0; i < n; i += step) {
         const r = rgba[i*4] - black, g = rgba[i*4+1] - black, b = rgba[i*4+2] - black;
         // Ignore le fond quasi noir (bruit de lecture) pour ne pas biaiser
         // la moyenne — même seuil que meanBrightness().
-        if ((r + g + b) / 3 > 10 / 255) { sumR += r; sumG += g; sumB += b; count++; }
+        if ((r + g + b) / 3 > thr) { sumR += r; sumG += g; sumB += b; count++; }
     }
     if (count < 10 || sumR <= 0 || sumG <= 0 || sumB <= 0) return [1, 1, 1];
     const meanR = sumR / count, meanG = sumG / count, meanB = sumB / count;
@@ -1163,7 +1179,7 @@ export class StreamingStacker extends EventTarget {
         const manual = this._stretchMode === 'manual' ? {
             low: this._stretchLow, high: this._stretchHigh, beta: this._stretchBeta, contrast: this._contrast,
             gamma: this._gamma, discWhite: this._discWhite, black: this._blackLevel, bgNeutral: this._bgNeutral,
-            awbGains: this._awbEnabled ? computeAWBGains(snap.data, snap.width, snap.height, this._blackLevel) : null,
+            awbGains: this._awbEnabled ? computeAWBGains(snap.data, snap.width, snap.height, this._blackLevel, 16, this._mode === 'lucky') : null,
             fixed: this._fixed?.manual ?? null,
         } : null;
         const key = `${this._starMix.stretch}|${target.toFixed(3)}|`
@@ -2293,7 +2309,7 @@ export class StreamingStacker extends EventTarget {
         if (lock && this._liveP) return this._liveP;
         if (!sample) return null;
         const { data, width: w, height: h } = sample;
-        const awb = this._awbEnabled ? computeAWBGains(data, w, h, 0, 1) : null;
+        const awb = this._awbEnabled ? computeAWBGains(data, w, h, 0, 1, this._mode === 'lucky') : null;
         return this._liveP = manualStretchParams(data, w * h, this._stretchLow, this._stretchHigh, this._stretchBeta,
                                    awb, this._contrast, this._gamma, this._discWhite, 0, 1);
     }
@@ -2314,7 +2330,7 @@ export class StreamingStacker extends EventTarget {
         const snap = this._lastSnap;
         if (!snap || !this._canvas) return;
         const { width: w, height: h } = snap;
-        const awbGains = this._awbEnabled ? computeAWBGains(snap.data, w, h, this._blackLevel) : null;
+        const awbGains = this._awbEnabled ? computeAWBGains(snap.data, w, h, this._blackLevel, 16, this._mode === 'lucky') : null;
         const post = this._postActive;
         const dc = this._deconvOpts;
         // image sans étoiles : la déconvolution passe sur la couche d'étoiles (_starLayer),
