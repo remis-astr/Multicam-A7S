@@ -6,6 +6,8 @@
 <style>
   html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font: 13px system-ui, sans-serif; color: #ccc; }
   canvas { display: block; }
+  canvas[hidden] { display: none; }
+  #noisy { position: fixed; inset: 0; pointer-events: none; }
   #panel { position: fixed; top: 8px; left: 8px; background: rgba(20,20,20,.85); padding: 8px 10px; border-radius: 6px;
            display: grid; grid-template-columns: auto 160px 48px; gap: 4px 8px; align-items: center;
            max-height: calc(100vh - 32px); overflow-y: auto; }
@@ -21,6 +23,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
+<canvas id="noisy" hidden></canvas>
 <div id="panel">
   <select id="obj">
     <option value="jupiter">Jupiter (Hubble)</option>
@@ -49,6 +52,10 @@
   <div class="row"><label>Scintillation (%)</label><input id="scint" type="range" min="0" max="30" value="0"><span id="scint-v"></span></div>
   <div class="row"><label title="Agitation et déformation grossissent avec le flou">Tout suit le cycle</label><input id="couple" type="checkbox" checked><span></span></div>
 
+  <h4>Bruit de la caméra</h4>
+  <div class="row"><label title="Écart-type, en niveaux sur 255, indépendant sur chaque couleur ; 0 : aucun">Bruit (niveaux)</label><input id="noise" type="range" min="0" max="80" step="1" value="0"><span id="noise-v"></span></div>
+  <div class="row"><label title="Taille d'un grain, en pixels d'écran">Grain du bruit (px)</label><input id="grain" type="range" min="1" max="12" step="1" value="2"><span id="grain-v"></span></div>
+
   <button id="pause">Pause (Espace)</button>
   <button id="center">Recentrer (C)</button>
   <button id="fs">Plein écran (F)</button>
@@ -58,6 +65,9 @@
     l'objet se tord : c'est elle que le Lucky Stack redresse. Flou : il passe du permanent au pire suivant un cycle
     (période, part de hasard) ; « moments nets » : part du cycle où le seeing est au meilleur, les images que le
     tri doit garder. Si « tout suit le cycle » est coché, agitation et déformation grossissent avec le flou (×0,25 à ×1).
+    Bruit : ajouté à tout l'écran, renouvelé à chaque image, sans suivre ni l'objet ni le flou. Écran filmé : un grain
+    plus petit qu'un pixel de la caméra est lissé, l'agrandir jusqu'à le voir sur ses images. Le fond noir ne peut pas
+    descendre sous 0 : il s'éclaircit un peu avec le bruit.
     L'objet rebondit sur les bords de l'écran (la surface lunaire, plus grande que l'écran, va et vient en le couvrant).
     Flèches : saut de 40 px. H : masquer ce panneau. Réglages gardés par le navigateur.<br>
     Images : Jupiter NASA/ESA/A. Simon/M. H. Wong (OPAL 2024), Saturne NASA/ESA/E. Karkoschka (2004),
@@ -69,7 +79,7 @@ const c = document.getElementById('c');
 let g = c.getContext('2d');
 const $ = (id) => document.getElementById(id);
 const ids = ['size', 'zoom', 'speed', 'dir', 'lum', 'jitter', 'jfreq', 'warp', 'cell',
-             'blurmin', 'blurmax', 'period', 'rand', 'calm', 'scint'];
+             'blurmin', 'blurmax', 'period', 'rand', 'calm', 'scint', 'noise', 'grain'];
 const checks = ['bands', 'couple'];
 const hasImages = typeof PLANET_IMAGES === 'object';
 try {
@@ -269,6 +279,65 @@ function seeing(t) {
   return Math.max(0, Math.min(1, (q - calm) / (1 - calm)));
 }
 
+// Bruit de la caméra : le canevas 2D passe en texture dans un second canevas
+// WebGL2 posé dessus, qui ajoute à chaque grain un tirage gaussien par couleur
+// (hachage entier pcg3d de la position et du numéro d'image, Box-Muller)
+const nc = $('noisy');
+let gl = null, glLoc = null, noiseFail = false, noiseN = 0;
+function noiseInit() {
+  const ctx = nc.getContext('webgl2', { alpha: false, antialias: false });
+  if (!ctx) return false;
+  const prog = ctx.createProgram();
+  for (const [type, code] of [[ctx.VERTEX_SHADER, `#version 300 es
+    void main() { gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.); }`],
+  [ctx.FRAGMENT_SHADER, `#version 300 es
+    precision highp float; precision highp int;
+    uniform sampler2D img; uniform float sigma; uniform int grain, n;
+    out vec4 o;
+    uvec3 pcg3d(uvec3 v) {
+      v = v * 1664525u + 1013904223u;
+      v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+      v ^= v >> 16u;
+      v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
+      return v;
+    }
+    vec3 unit(uvec3 v) { return (vec3(v >> 9u) + .5) / 8388608.; }
+    void main() {
+      ivec2 p = ivec2(gl_FragCoord.xy);
+      p.y = textureSize(img, 0).y - 1 - p.y;
+      uvec3 k = uvec3(p / grain, n);
+      vec3 a = unit(pcg3d(k)), b = unit(pcg3d(k + uvec3(0u, 65536u, 0u)));
+      vec3 z = sqrt(-2. * log(a)) * cos(6.2831853 * b);
+      o = vec4(texelFetch(img, p, 0).rgb + sigma * z, 1.);
+    }`]]) {
+    const sh = ctx.createShader(type);
+    ctx.shaderSource(sh, code); ctx.compileShader(sh); ctx.attachShader(prog, sh);
+    if (!ctx.getShaderParameter(sh, ctx.COMPILE_STATUS)) console.error(ctx.getShaderInfoLog(sh));
+  }
+  ctx.linkProgram(prog);
+  if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) return false;
+  ctx.useProgram(prog);
+  ctx.bindTexture(ctx.TEXTURE_2D, ctx.createTexture());
+  for (const k of ['MIN', 'MAG']) ctx.texParameteri(ctx.TEXTURE_2D, ctx[`TEXTURE_${k}_FILTER`], ctx.NEAREST);
+  for (const k of ['S', 'T']) ctx.texParameteri(ctx.TEXTURE_2D, ctx[`TEXTURE_WRAP_${k}`], ctx.CLAMP_TO_EDGE);
+  glLoc = Object.fromEntries(['sigma', 'grain', 'n'].map((k) => [k, ctx.getUniformLocation(prog, k)]));
+  gl = ctx;
+  return true;
+}
+function drawNoise() {
+  const sigma = +$('noise').value;
+  if (sigma && !gl && !noiseFail) noiseFail = !noiseInit();
+  nc.hidden = !sigma || !gl;
+  if (nc.hidden) return;
+  if (nc.width !== W || nc.height !== H) { nc.width = W; nc.height = H; }
+  gl.viewport(0, 0, W, H);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.uniform1f(glLoc.sigma, sigma / 255);
+  gl.uniform1i(glLoc.grain, +$('grain').value);
+  gl.uniform1i(glLoc.n, noiseN = (noiseN + 1) % 1e9);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
 const hasFilter = typeof g.filter === 'string';
 let last = performance.now(), fpsAvg = 60, statusAt = 0;
 function frame(t) {
@@ -298,12 +367,14 @@ function frame(t) {
 
   g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
   drawPlanet(x + jx, y + jy, +$('warp').value * k, simT, filter);
+  drawNoise();
 
   if (t - statusAt > 200) {
     statusAt = t;
     const bar = '█'.repeat(Math.round(q * 10)).padEnd(10, '·');
     $('status').textContent = `seeing ${bar} flou ${blur.toFixed(1)} px  ${fpsAvg.toFixed(0)} i/s` +
-      (hasFilter ? '' : '  (flou non géré par ce navigateur)');
+      (hasFilter ? '' : '  (flou non géré par ce navigateur)') +
+      (noiseFail ? '  (bruit non géré : pas de WebGL2)' : '');
   }
   requestAnimationFrame(frame);
 }
