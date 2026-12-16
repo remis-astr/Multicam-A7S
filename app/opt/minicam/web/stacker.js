@@ -308,6 +308,38 @@ function applyObjectSaturation(d, n, amount, thr) {
 // Preview stretch : percentiles sur échantillon 1/16, LUT arcsinh, rendu canvas
 // ---------------------------------------------------------------------------
 
+// Pixels du stack qu'aucune image ne couvre (bords d'une surface recalée : 0
+// exactement) : remplis par le pixel couvert le plus proche de la ligne, ou
+// par la ligne couverte la plus proche, avant les réseaux. Laissés à 0, ils
+// leur montraient une marche abrupte, et leur correction, prise pour le noir
+// de l'image par l'étirement, délavait tout. Renvoie leurs indices.
+function fillEmpty(rgb, w, h) {
+    const empty = [];
+    for (let i = 0; i < w * h; i++) if (!(rgb[3 * i] || rgb[3 * i + 1] || rgb[3 * i + 2])) empty.push(i);
+    if (!empty.length || empty.length === w * h) return empty;
+    const hole = new Uint8Array(w * h);
+    for (const i of empty) hole[i] = 1;
+    const copy = (to, from) => rgb.copyWithin(3 * to, 3 * from, 3 * from + 3);
+    const rows = [];
+    for (let y = 0; y < h; y++) {
+        const o = y * w;
+        let x0 = -1;                     // dernier pixel couvert à gauche
+        for (let x = 0; x < w; x++) {
+            if (hole[o + x]) continue;
+            for (let k = x0 + 1; k < x; k++) copy(o + k, x0 >= 0 && k - x0 <= x - k ? o + x0 : o + x);
+            x0 = x;
+        }
+        if (x0 < 0) continue;
+        for (let k = x0 + 1; k < w; k++) copy(o + k, o + x0);
+        rows.push(y);
+    }
+    for (let y = 0, j = 0; y < h; y++) {
+        while (j + 1 < rows.length && Math.abs(rows[j + 1] - y) <= Math.abs(rows[j] - y)) j++;
+        if (rows[j] !== y) rgb.copyWithin(3 * y * w, 3 * rows[j] * w, 3 * (rows[j] + 1) * w);
+    }
+    return empty;
+}
+
 // Paramètres de l'étirement manuel : percentiles sur un pixel sur `step`,
 // LUT 8 bits (arcsinh, gamma, contraste), gains de balance. Partagés par
 // stretchToCanvas et le direct WebGPU de Lucky Stack (lucky_live.js).
@@ -1281,6 +1313,8 @@ export class StreamingStacker extends EventTarget {
         const { width: w, height: h, data } = snap, n = w * h;
         const rgb = new Float32Array(3 * n);
         for (let i = 0; i < n; i++) { rgb[3 * i] = data[4 * i]; rgb[3 * i + 1] = data[4 * i + 1]; rgb[3 * i + 2] = data[4 * i + 2]; }
+        // surfaces seulement : autour d'une planète, 0 peut être le vrai ciel
+        const empty = this._bigSurface ? fillEmpty(rgb, w, h) : [];
         const t0 = performance.now(), key = this._npuKey;
         const r = await fetch(`/npu/luckydn?w=${w}&h=${h}&sharp=${+(this._npuOps.luckySharp > 0)}`
             + `&gen=${+(this._npuOps.luckyGen > 0)}`, {
@@ -1290,6 +1324,7 @@ export class StreamingStacker extends EventTarget {
         const rgba = (off) => {
             const d = new Float32Array(buf, off, 3 * n), o = new Float32Array(4 * n);
             for (let i = 0; i < n; i++) { o[4 * i] = d[3 * i]; o[4 * i + 1] = d[3 * i + 1]; o[4 * i + 2] = d[3 * i + 2]; }
+            for (const i of empty) o.fill(0, 4 * i, 4 * i + 3);
             return o;
         };
         // couches de netteté à la suite du débruitage, dans l'ordre de l'en-tête

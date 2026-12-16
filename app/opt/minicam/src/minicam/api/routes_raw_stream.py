@@ -129,7 +129,7 @@ class Preselector:
 
 def _sharpness(plane: np.ndarray) -> float:
     """Score de netteté passe-bande, même principe que celui du navigateur
-    (cpu_analyze_worker.js) : pyrDown (lissage 5×5 + réduction 2×), lissage 5×5 puis
+    (cpu_analyze_worker.js) : pyrDown (lissage 5×5 + réduction 2×), lissage 3×3 puis
     Laplacien 4 voisins, écart-type sur le disque (> 30 % du max) divisé par
     sa luminosité moyenne. Le Laplacien du plan brut mesurait surtout le
     bruit pixel : sur des RAW Bayer, il ne gardait pas plus les meilleures
@@ -137,11 +137,12 @@ def _sharpness(plane: np.ndarray) -> float:
     second lissage sert aux surfaces : sur le relief doux de la Lune, pyrDown
     seul laissait surtout du bruit (gain du tri sur le hasard, 10 % gardées :
     66 % de l'idéal en 4K, 76 % sur un crop ; ~100 % avec), sans rien changer
-    au tri de Jupiter et Saturne (2026-12-15). Avant ce lissage : ~0,6 ms
+    au tri de Jupiter et Saturne (2026-12-15) ; 3×3 plutôt que 5×5 : ~5 % de
+    détail fin en plus sur 12 demi-vidéos de Jupiter. Avant ce lissage : ~0,6 ms
     en 144×144, ~1,8 ms en 320×240 sur un cœur du Pi Zero 2 W.
     Repli sur tout le plan quand le disque est trop petit ou absent (Lune
     en surface, champ vide)."""
-    b = cv2.GaussianBlur(cv2.pyrDown(np.asarray(plane, dtype=np.float32)), (5, 5), 0)
+    b = cv2.GaussianBlur(cv2.pyrDown(np.asarray(plane, dtype=np.float32)), (3, 3), 0)
     lap = cv2.Laplacian(b, cv2.CV_32F, ksize=1)
     peak = float(b.max())
     mask = cv2.compare(b, 0.3 * peak, cv2.CMP_GT) if peak > 0 else None
